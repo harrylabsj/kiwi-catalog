@@ -303,8 +303,10 @@ def exchange(
 # 明文前缀：入口以 Authorization: Bearer cmt_… 使用；前缀同时让目录侧把
 # 「商家连接器凭据」与 admin token / owner token / 会话 cookie 区分开。
 MERCHANT_TOKEN_PREFIX = "cmt_"
-# 商家目录令牌作用域：读写本商家的公开资料（发布仍须商家在门户确认页批准，
-# 令牌本身不能直接把 draft 变成 published）。
+# 商家目录令牌作用域：读写本商家的公开资料——含直接发布与撤下（生效即时，
+# 无需门户再次确认）。凭据即发布权：妥善保管，泄露时立即在门户撤销。
+# 历史（schema v32 引入时）曾有"发布须门户确认页批准"的设想，与现状不符，
+# 不要据旧注释推断权限；以 handlers/merchant_publications.py 的实际校验为准。
 DEFAULT_MERCHANT_TOKEN_SCOPE = "catalog:read catalog:write"
 # 缺省有效期 90 天（对齐入口对 WorkBuddy 的 refresh 生命周期；过期后商家需
 # 重新走一次连接流程，撤销即时生效）。
