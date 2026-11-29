@@ -410,6 +410,33 @@ class AccountsApiTest(unittest.TestCase):
         )
         self.assertEqual(status, 403, payload)
 
+    def test_suspended_account_login_states_suspension(self) -> None:
+        # 停用后存量会话 fail-closed；凭据正确的重登得到明确的"已停用"错误，
+        # 不再伪装成"邮箱或密码不正确"（2026-11-29 验收修订）。
+        cookie = self._register()
+        from kiwi_catalog.db.session import db_session
+
+        with db_session(self.db_path) as conn:
+            conn.execute(
+                "update merchant_accounts set status='suspended' where email=?",
+                ("ops@acme.example",),
+            )
+        status, payload, _ = _call_http(self.app, "GET", "/v1/accounts/me", cookie=cookie)
+        self.assertEqual(status, 403, payload)
+        status, payload, _ = _call_http(
+            self.app, "POST", "/v1/accounts/login",
+            json.dumps({"email": "ops@acme.example", "password": "strong-pw-123"}).encode(),
+        )
+        self.assertEqual(status, 403, payload)
+        self.assertIn("停用", str(payload.get("error")))
+        # 密码错误仍维持防枚举口径（不泄露停用状态）
+        status, payload, _ = _call_http(
+            self.app, "POST", "/v1/accounts/login",
+            json.dumps({"email": "ops@acme.example", "password": "wrong-password"}).encode(),
+        )
+        self.assertEqual(status, 403, payload)
+        self.assertNotIn("停用", str(payload.get("error")))
+
     def _rate_limit_count(self, key: str) -> int:
         from kiwi_catalog.db.session import db_session
 
