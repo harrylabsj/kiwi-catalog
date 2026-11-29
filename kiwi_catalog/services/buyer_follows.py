@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import sqlite3
+import secrets
 from datetime import UTC, datetime
 from typing import Any
 
@@ -172,7 +173,12 @@ def list_follows(conn: sqlite3.Connection, *, buyer_subject: str) -> list[dict[s
 
 
 def fetch_updates(conn: sqlite3.Connection, *, buyer_subject: str) -> list[dict[str, Any]]:
-    """Return the unread page. Only an explicit acknowledgment advances the watermark."""
+    """Return the unread page. Only an explicit acknowledgment advances the watermark.
+
+    每组更新携带一次性 ``ack_token``（服务端记下对应的待确认水位）——客户端
+    只能确认「上次实际返回给它」的内容，不能凭转述的时间戳推进水位。重复
+    拉取会重新签发 token 并使旧 token 失效（最新拉取胜出）。
+    """
     rows = conn.execute(
         "select * from buyer_follows where buyer_subject = ? and status = 'active'"
         " order by created_at asc, merchant_id asc",
@@ -192,23 +198,36 @@ def fetch_updates(conn: sqlite3.Connection, *, buyer_subject: str) -> list[dict[
         if not events:
             continue
         new_seen_at = str(events[-1]["created_at"])
+        ack_token = secrets.token_urlsafe(24)
+        conn.execute(
+            "update buyer_follows set pending_seen_at=?, pending_ack_token=?, updated_at=?"
+            " where buyer_subject=? and merchant_id=?",
+            (new_seen_at, ack_token, now_iso(), buyer_subject, merchant_id),
+        )
         updates.append({
             "merchant_id": merchant_id, "merchant_name": _merchant_name(conn, merchant_id),
-            "events": events, "last_seen_at": new_seen_at,
+            "events": events, "last_seen_at": new_seen_at, "ack_token": ack_token,
         })
     return updates
 
 
 def acknowledge_updates(conn: sqlite3.Connection, buyer_subject: str, watermarks: Any) -> None:
+    """按不透明 ack_token 推进水位：token 只由上次拉取签发，推进值取服务端
+    记录的 pending_seen_at——不接受客户端自述的时间戳。token 不匹配（过期、
+    已被覆盖或伪造）是 no-op，不报错（幂等重放语义）。
+    """
     if not isinstance(watermarks, dict) or len(watermarks) > 500:
         raise ValidationError("watermarks must be an object of up to 500 merchants")
-    for merchant_id, stamp in watermarks.items():
-        if not isinstance(merchant_id, str) or not isinstance(stamp, str) or len(stamp) > 64:
+    for merchant_id, token in watermarks.items():
+        if not isinstance(merchant_id, str) or not isinstance(token, str) or len(token) > 64:
             raise ValidationError("invalid follow watermark")
-        conn.execute("update buyer_follows set last_seen_at=?, updated_at=?"
-                     " where buyer_subject=? and merchant_id=? and status='active' and last_seen_at<?"
-                     " and exists (select 1 from merchant_public_events where merchant_id=? and created_at=?)",
-                     (stamp, now_iso(), buyer_subject, merchant_id, stamp, merchant_id, stamp))
+        conn.execute(
+            "update buyer_follows set last_seen_at=pending_seen_at, pending_seen_at='',"
+            " pending_ack_token='', updated_at=?"
+            " where buyer_subject=? and merchant_id=? and status='active'"
+            " and pending_ack_token=? and pending_seen_at<>''",
+            (now_iso(), buyer_subject, merchant_id, token),
+        )
 
 
 def follower_count(conn: sqlite3.Connection, merchant_id: str) -> int:

@@ -45,6 +45,10 @@ def _matches_endpoint(binding: sqlite3.Row) -> bool:
 
 
 def _is_workbuddy(binding: sqlite3.Row) -> bool:
+    """免码 relay 的信任锚点：`*.app.workbuddy.host` 后缀（前导点匹配，伪造域
+    如 evilworkbuddy.host 不匹配）。管理面注意：本判断的安全强度等同平台对
+    该 DNS zone 的控制权——zone 内任意 host 都视为平台托管运行时。换托管域
+    或允许额外平台时须同步收窄此名单（目前是硬编码唯一锚点）。"""
     try:
         origin = urlsplit(str(binding["runtime_origin"]))
     except ValueError:

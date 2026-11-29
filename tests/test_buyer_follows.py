@@ -437,10 +437,24 @@ class BuyerFollowsApiTest(unittest.TestCase):
             ["增量商品一", "增量商品二", "增量商品三"],
         )
         self.assertEqual([e["version"] for e in block["events"]], [1, 2, 3])
-        self.assertEqual(self._updates(self.cookie_c)[1]["updates"], [block])
+        # 重复拉取返回同样内容，但重新签发 ack_token（最新拉取胜出）
+        replay = self._updates(self.cookie_c)[1]["updates"]
+        self.assertEqual(len(replay), 1)
+        self.assertEqual(
+            {k: v for k, v in replay[0].items() if k != "ack_token"},
+            {k: v for k, v in block.items() if k != "ack_token"},
+        )
+        self.assertNotEqual(replay[0]["ack_token"], block["ack_token"])
+        # 伪造/自述时间戳 ack 一律 no-op：水位不前进，事件仍可重读
+        status, _ = self._raw("POST", "/v1/me/follows/updates/ack",
+                              {"watermarks": {self.merchant_a: block["last_seen_at"]}}, self.cookie_c)
+        self.assertEqual(status, 200)
+        status, replay2 = self._updates(self.cookie_c)
+        self.assertEqual(len(replay2["updates"]), 1)
+        # 凭上次拉取签发的 token ack（幂等，重放同样 ok）
         for _ in range(2):
             status, _ = self._raw("POST", "/v1/me/follows/updates/ack",
-                                  {"watermarks": {self.merchant_a: block["last_seen_at"]}}, self.cookie_c)
+                                  {"watermarks": {self.merchant_a: replay2["updates"][0]["ack_token"]}}, self.cookie_c)
             self.assertEqual(status, 200)
         # 再拉：空（不重）
         status, payload = self._updates(self.cookie_c)
@@ -465,7 +479,7 @@ class BuyerFollowsApiTest(unittest.TestCase):
         titles = [e["payload"]["title"] for m in payload["updates"] for e in m["events"]]
         self.assertEqual(titles, ["茶叶商品"])
         self._raw("POST", "/v1/me/follows/updates/ack",
-                  {"watermarks": {self.merchant_a: payload["updates"][0]["last_seen_at"]}}, self.cookie_c)
+                  {"watermarks": {self.merchant_a: payload["updates"][0]["ack_token"]}}, self.cookie_c)
         status, payload = self._updates(self.cookie_c)
         self.assertEqual(payload["updates"], [])
 

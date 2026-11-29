@@ -211,8 +211,9 @@ def request_register_code(
 
     邮箱已注册 → 409（**明确提示**，刻意接受枚举代价换取 UX 清晰：商家一眼
     知道该去登录而不是等一封永远不来的验证码）。否则签发 6 位码并发信；
-    发信失败抛异常 → 事务回滚（fail-closed，与 issue_verification 同语义，
-    不留半条记录）。console 模式响应回显明文码（开发/演示，也是验收脚本的
+    发信失败抛异常（fail-closed，与 issue_verification 同语义）——预留式
+    写入失败时恢复覆盖前的旧验证码/已签发 ticket，新邮箱则删除半条预留，
+    不留不可用记录。console 模式响应回显明文码（开发/演示，也是验收脚本的
     契约）；smtp 模式只进邮箱。
 
     限流三道闸（发信风险随发码步骤前移）：per-email + per-IP 前缀 + 全局

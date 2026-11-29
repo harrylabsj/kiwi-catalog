@@ -381,6 +381,18 @@ def _current_active_binding(conn, catalog_agent_id: str):
     ).fetchone()
 
 
+def _begin_immediate(conn: sqlite3.Connection) -> None:
+    """BEGIN IMMEDIATE 的 busy_timeout 失败映射为可重试的 409，而不是未分类 500。
+
+    busy_timeout（默认 5000ms）内拿不到写锁 = 另一个绑定/写入在途；客户端
+    重试即可恢复，与 IntegrityError→409 的并发撞车同口径。
+    """
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as exc:
+        raise ConflictError("concurrent binding write in progress; retry") from exc
+
+
 def _next_binding_version(conn: sqlite3.Connection, catalog_agent_id: str) -> int:
     return int(conn.execute(
         "select coalesce(max(binding_version), 0) + 1 from runtime_bindings where catalog_agent_id = ?",
@@ -504,7 +516,7 @@ def create_runtime_binding(
     notify_request: dict[str, Any] | None = None
     with db_session(db_path) as conn:
         # 保证验签所用的当前绑定与写入时看到的历史版本来自同一事务。
-        conn.execute("BEGIN IMMEDIATE")
+        _begin_immediate(conn)
         agent = conn.execute(
             "select * from catalog_agents where catalog_agent_id = ?", (agent_id,)
         ).fetchone()
@@ -754,7 +766,7 @@ def _create_enrollment_binding(db_path: str | Path, agent_id: str, payload: dict
         challenge_jws_payload = _read_jws_payload(str(response["signature"]))
         _check_enrollment_exp({**challenge_jws_payload, "exp": response["expires_at"]})
         with db_session(db_path) as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_immediate(conn)
             row = conn.execute("select * from enrollments where enrollment_id=?", (enrollment_id,)).fetchone()
             agent = conn.execute("select * from catalog_agents where catalog_agent_id=?", (agent_id,)).fetchone()
             if datetime.fromisoformat(str(challenge_request["expires_at"])) <= datetime.now(UTC):

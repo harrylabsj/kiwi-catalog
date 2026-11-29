@@ -699,6 +699,15 @@ def heartbeat_catalog_agent(
             )
             actor = f"runtime:{verified.get('binding_id', '')}"
             rate_actor = f"runtime:{catalog_agent_id}:{verified['binding_id']}"
+            # 验签通过即记录专用心跳时间——运维「近期在线」读这一列，不依赖
+            # 会被清理的限流桶（P2-8：限流表有 7 天保留期惰性清理）。
+            from kiwi_catalog.db.session import now_iso
+
+            conn.execute(
+                "update runtime_bindings set last_signed_heartbeat_at=?, updated_at=?"
+                " where binding_id=?",
+                (now_iso(), now_iso(), str(verified["binding_id"])),
+            )
         else:
             actor = _require_catalog_write_auth(conn, agent, payload)
             # 审查 P1-1：按验证后的 actor 分桶（呈现 token 不是身份）。

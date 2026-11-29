@@ -31,7 +31,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-CURRENT_SCHEMA_VERSION = 60
+CURRENT_SCHEMA_VERSION = 62
 
 
 @dataclass(frozen=True)
@@ -2174,6 +2174,29 @@ def migration_060_receipt_lookup(conn: sqlite3.Connection) -> None:
         conn.row_factory = original_factory
 
 
+def migration_061_follow_ack_tokens(conn: sqlite3.Connection) -> None:
+    """不透明 follow-ack token：拉取时服务端记下待确认水位，ack 只能凭上次
+    拉取签发的 token 推进（不接受客户端自述时间戳）。"""
+    for column in ("pending_seen_at", "pending_ack_token"):
+        if (column,) not in [
+            (str(row[1]),) for row in conn.execute("pragma table_info(buyer_follows)")
+        ]:
+            conn.execute(
+                f"alter table buyer_follows add column {column} text not null default ''"
+            )
+
+
+def migration_062_binding_heartbeat(conn: sqlite3.Connection) -> None:
+    """独立 last-signed-heartbeat 列：运维「近期在线」信号不再挂在会被清理的
+    限流表（agent_catalog_write_rate_limits）生命周期上。"""
+    if ("last_signed_heartbeat_at",) not in [
+        (str(row[1]),) for row in conn.execute("pragma table_info(runtime_bindings)")
+    ]:
+        conn.execute(
+            "alter table runtime_bindings add column last_signed_heartbeat_at text not null default ''"
+        )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "agent_catalog", migration_001_agent_catalog),
     Migration(2, "agent_catalog_register_limits", migration_002_agent_catalog_register_limits),
@@ -2235,6 +2258,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(58, "agent_endpoint_uniqueness", migration_058_agent_endpoint_uniqueness),
     Migration(59, "operational_indexes", migration_059_operational_indexes),
     Migration(60, "receipt_lookup", migration_060_receipt_lookup),
+    Migration(61, "follow_ack_tokens", migration_061_follow_ack_tokens),
+    Migration(62, "binding_heartbeat", migration_062_binding_heartbeat),
 )
 
 

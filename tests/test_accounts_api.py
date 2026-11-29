@@ -1807,6 +1807,94 @@ class UndeliverableRecipientTest(unittest.TestCase):
             self.assertEqual(accounts.verify_registration_code(conn, address, first.code), "")
             self.assertTrue(accounts.verify_registration_code(conn, address, second.code))
 
+    def test_resend_failure_restores_previous_code_and_ticket(self) -> None:
+        """审查 P2-6：注册重发 SMTP 失败恢复覆盖前的旧状态——已签发 ticket 不丢。"""
+        from kiwi_catalog.db.session import db_session
+        from kiwi_catalog.services import accounts
+
+        address = "restore@example.test"
+        with mock.patch.object(
+            accounts, "generate_verification_code", side_effect=["333333", "444444"]
+        ):
+            with db_session(self.db_path) as conn:
+                first = accounts.start_registration(conn, address)
+            with mock.patch.object(accounts, "send_verification_email"):
+                accounts.deliver_code(self.db_path, first)
+            with db_session(self.db_path) as conn:
+                ticket = accounts.verify_registration_code(conn, address, "333333")
+            self.assertTrue(ticket)
+            # 重发预留覆盖 code 并作废 ticket；SMTP 失败 → 恢复覆盖前的状态。
+            with db_session(self.db_path) as conn:
+                second = accounts.start_registration(conn, address)
+            with mock.patch.object(
+                accounts, "send_verification_email", side_effect=RuntimeError("smtp down")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "smtp down"):
+                    accounts.deliver_code(self.db_path, second)
+            with db_session(self.db_path) as conn:
+                row = conn.execute(
+                    "select code_hash, ticket_hash from registration_verifications"
+                    " where email=?",
+                    (address,),
+                ).fetchone()
+            # 旧码已消费（code_hash 为空），但 ticket 恢复可用，预留被清掉。
+            self.assertEqual(row["code_hash"], "")
+            self.assertEqual(row["ticket_hash"], accounts.token_digest(ticket))
+
+    def test_verification_and_reset_failure_restore_old_codes(self) -> None:
+        """审查 P2-6：verification / reset 换发 SMTP 失败恢复旧 digest，旧码仍可用。"""
+        from kiwi_catalog.db.session import db_session
+        from kiwi_catalog.services import accounts
+
+        email = "restore-verify@example.test"
+        with db_session(self.db_path) as conn:
+            conn.execute(
+                "insert into merchant_accounts (email, password_hash, merchant_name,"
+                " created_at, updated_at) values (?, ?, ?, ?, ?)",
+                (email, "hash", "Restore", "2026-11-29T00:00:00+00:00",
+                 "2026-11-29T00:00:00+00:00"),
+            )
+            account_id = conn.execute(
+                "select account_id from merchant_accounts where email=?", (email,)
+            ).fetchone()["account_id"]
+        cases = (
+            ("verification", "verification_code_hash", "555555", "666666"),
+            ("reset", "reset_code_hash", "777777", "888888"),
+        )
+        for kind, column, first_code, second_code in cases:
+            with self.subTest(kind=kind):
+                issue = (
+                    accounts.issue_verification
+                    if kind == "verification"
+                    else accounts.issue_password_reset
+                )
+                sender = (
+                    "send_verification_email"
+                    if kind == "verification"
+                    else "send_password_reset_email"
+                )
+                with mock.patch.object(
+                    accounts, "generate_verification_code", side_effect=[first_code, second_code]
+                ):
+                    with db_session(self.db_path) as conn:
+                        first = issue(conn, account_id, email)
+                    with mock.patch.object(accounts, sender):
+                        accounts.deliver_code(self.db_path, first)
+                    with db_session(self.db_path) as conn:
+                        second = issue(conn, account_id, email)
+                    with mock.patch.object(
+                        accounts, sender, side_effect=RuntimeError("smtp down")
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "smtp down"):
+                            accounts.deliver_code(self.db_path, second)
+                    with db_session(self.db_path) as conn:
+                        row = conn.execute(
+                            f"select {column} from merchant_accounts where account_id=?",
+                            (account_id,),
+                        ).fetchone()
+                    # 旧 digest 恢复：旧码重新可用，用户不被锁到重发成功为止。
+                    self.assertEqual(row[column], accounts.token_digest(first_code))
+
     def test_register_code_with_rejected_recipient_is_400_not_500(self) -> None:
         import smtplib
 

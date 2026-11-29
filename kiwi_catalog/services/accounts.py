@@ -299,9 +299,14 @@ class PendingCode:
     email: str
     code: str = field(repr=False)
     reservation: str = field(repr=False)
+    # 预留覆盖前的旧 digest 状态（列名, 值）——SMTP 失败时按 CAS 恢复，让旧码
+    # 重新可用；None 表示此前没有记录（仅注册新行），失败时删除半条预留。
+    previous: tuple[tuple[str, str], ...] | None = field(repr=False, default=None)
 
 
-def _reserve_code(kind: str, email: str) -> tuple[str, str | PendingCode]:
+def _reserve_code(
+    kind: str, email: str, previous: tuple[tuple[str, str], ...] | None = None
+) -> tuple[str, str | PendingCode]:
     mode = _verification_mode()
     code = generate_verification_code()
     if mode == "console":
@@ -309,7 +314,7 @@ def _reserve_code(kind: str, email: str) -> tuple[str, str | PendingCode]:
     if mode != "smtp":
         raise RuntimeError("email verification is not configured (KIWI_CATALOG_EMAIL_VERIFICATION_MODE)")
     reservation = "pending:" + secrets.token_urlsafe(24)
-    return reservation, PendingCode(kind, email, code, reservation)
+    return reservation, PendingCode(kind, email, code, reservation, previous)
 
 
 def deliver_code(db_path: str | Path, pending: str | PendingCode) -> str:
@@ -317,20 +322,31 @@ def deliver_code(db_path: str | Path, pending: str | PendingCode) -> str:
         return pending
     from kiwi_catalog.db.session import db_session
 
-    sender = send_password_reset_email if pending.kind == "reset" else send_verification_email
-    try:
-        sender(pending.email, pending.code)
-    except Exception:
-        if pending.kind == "registration":
-            with db_session(db_path) as conn:
-                conn.execute("delete from registration_verifications where email=? and code_hash=?",
-                             (pending.email, pending.reservation))
-        raise
     targets = {
         "registration": ("registration_verifications", "code_hash"),
         "verification": ("merchant_accounts", "verification_code_hash"),
         "reset": ("merchant_accounts", "reset_code_hash"),
     }
+    sender = send_password_reset_email if pending.kind == "reset" else send_verification_email
+    try:
+        sender(pending.email, pending.code)
+    except Exception:
+        table, column = targets[pending.kind]
+        with db_session(db_path) as conn:
+            if pending.previous is None:
+                # 新注册：发送失败删除半条预留（与修复前整事务回滚等价）。
+                conn.execute(f"delete from {table} where email=? and {column}=?",
+                             (pending.email, pending.reservation))
+            else:
+                # 重发/换发：恢复被预留覆盖的旧 digest——旧验证/重置码在 SMTP
+                # 故障期间仍然可用。CAS（code_hash=预留）保证只在本预留仍是当前
+                # 值时回写，不覆盖并发重发写入的新预留。
+                assignments = ", ".join(f"{name}=?" for name, _ in pending.previous)
+                conn.execute(
+                    f"update {table} set {assignments} where email=? and {column}=?",
+                    (*[value for _, value in pending.previous], pending.email, pending.reservation),
+                )
+        raise
     table, column = targets[pending.kind]
     with db_session(db_path) as conn:
         # A resend or successfully consumed code wins over a delayed SMTP callback.
@@ -340,7 +356,18 @@ def deliver_code(db_path: str | Path, pending: str | PendingCode) -> str:
 
 
 def issue_verification(conn: sqlite3.Connection, account_id: int, email: str) -> str | PendingCode:
-    digest, delivery = _reserve_code("verification", email)
+    previous = conn.execute(
+        "select verification_code_hash, verification_expires_at"
+        " from merchant_accounts where account_id=?",
+        (account_id,),
+    ).fetchone()
+    restore = None
+    if previous is not None:
+        restore = (
+            ("verification_code_hash", str(previous["verification_code_hash"] or "")),
+            ("verification_expires_at", str(previous["verification_expires_at"] or "")),
+        )
+    digest, delivery = _reserve_code("verification", email, restore)
     conn.execute("update merchant_accounts set verification_code_hash=?, verification_expires_at=?,"
                  " updated_at=? where account_id=?", (digest, _registration_expiry(), now_iso(), account_id))
     return delivery
@@ -379,13 +406,27 @@ def start_registration(conn: sqlite3.Connection, email: str) -> str | PendingCod
 
     console 模式返回明文码（开发/演示，也是验收脚本的契约）；smtp 模式返回
     空串。**发信失败抛异常**（fail-closed，与 issue_verification 同款语义）：
-    SMTP 模式先保存不可用的预留标识，发送成功后按标识启用验证码。
+    SMTP 模式先保存不可用的预留标识，发送成功后按标识启用验证码；发送失败时
+    deliver_code 恢复覆盖前的旧验证码/已签发 ticket（新邮箱则删除半条预留）。
 
     调用方必须先确认该邮箱未注册——这里不做存在性检查，重复注册由
     register_account 的 UNIQUE 约束兜底。
     """
     normalized = str(email or "").strip().lower()
-    digest, delivery = _reserve_code("registration", normalized)
+    previous = conn.execute(
+        "select code_hash, code_expires_at, ticket_hash, ticket_expires_at"
+        " from registration_verifications where email = ?",
+        (normalized,),
+    ).fetchone()
+    restore = None
+    if previous is not None:
+        restore = (
+            ("code_hash", str(previous["code_hash"] or "")),
+            ("code_expires_at", str(previous["code_expires_at"] or "")),
+            ("ticket_hash", str(previous["ticket_hash"] or "")),
+            ("ticket_expires_at", str(previous["ticket_expires_at"] or "")),
+        )
+    digest, delivery = _reserve_code("registration", normalized, restore)
     now = now_iso()
     conn.execute(
         "insert into registration_verifications"
@@ -738,9 +779,20 @@ def issue_password_reset(
     """生成重置码、落库（SHA-256 + 15 分钟过期）、按模式发送。
 
     console 模式返回重置码明文（开发用）；smtp 模式返回空串（重置码只进
-    邮箱）；未配置 fail-closed（抛 RuntimeError）。
+    邮箱）；未配置 fail-closed（抛 RuntimeError）。smtp 模式发送失败时由
+    deliver_code 按预留恢复覆盖前的旧重置码。
     """
-    digest, delivery = _reserve_code("reset", email)
+    previous = conn.execute(
+        "select reset_code_hash, reset_expires_at from merchant_accounts where account_id=?",
+        (account_id,),
+    ).fetchone()
+    restore = None
+    if previous is not None:
+        restore = (
+            ("reset_code_hash", str(previous["reset_code_hash"] or "")),
+            ("reset_expires_at", str(previous["reset_expires_at"] or "")),
+        )
+    digest, delivery = _reserve_code("reset", email, restore)
     expires_at = (
         datetime.now(UTC) + timedelta(minutes=15)
     ).replace(microsecond=0).isoformat()
