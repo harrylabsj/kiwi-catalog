@@ -207,6 +207,28 @@ class HeartbeatBindingSignatureTest(unittest.TestCase):
 
     # ── 拒绝路径（与既有失败同码同形：403）────────────────────────────────
 
+    def test_signed_heartbeat_writes_binding_heartbeat_column(self) -> None:
+        # 签名心跳必须落 last_signed_heartbeat_at（062 专用列，ops"近期在线"的依据）
+        status, payload = self._heartbeat(signature=self._heartbeat_sig())
+        self.assertEqual(status, 200, payload)
+        after_ok = self._binding_heartbeat()
+        self.assertTrue(after_ok)
+        # 无凭据心跳（403）不得写入/清空该列
+        status, _ = self._heartbeat()
+        self.assertEqual(status, 403)
+        self.assertEqual(self._binding_heartbeat(), after_ok)
+
+    def _binding_heartbeat(self) -> str:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            row = conn.execute(
+                "select last_signed_heartbeat_at from runtime_bindings where binding_id = ?",
+                (self.binding_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        return str(row[0] or "") if row else ""
+
     def test_missing_or_bad_signature_rejected(self) -> None:
         # 无任何凭据 → 403（与既有 test_agent_freshness 一致）
         status, _ = self._heartbeat()
