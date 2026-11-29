@@ -385,11 +385,16 @@ def _begin_immediate(conn: sqlite3.Connection) -> None:
     """BEGIN IMMEDIATE 的 busy_timeout 失败映射为可重试的 409，而不是未分类 500。
 
     busy_timeout（默认 5000ms）内拿不到写锁 = 另一个绑定/写入在途；客户端
-    重试即可恢复，与 IntegrityError→409 的并发撞车同口径。
+    重试即可恢复，与 IntegrityError→409 的并发撞车同口径。其余
+    OperationalError（readonly 库、磁盘 I/O 损坏等）不是并发竞争，原样上抛
+    交给全局错误处理，避免把环境故障误报成"可重试的并发冲突"。
     """
     try:
         conn.execute("BEGIN IMMEDIATE")
     except sqlite3.OperationalError as exc:
+        message = str(exc).lower()
+        if "locked" not in message and "busy" not in message:
+            raise
         raise ConflictError("concurrent binding write in progress; retry") from exc
 
 

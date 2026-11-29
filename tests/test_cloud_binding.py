@@ -32,6 +32,7 @@ import asyncio
 import base64
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 import unittest.mock
@@ -45,7 +46,8 @@ from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption,
 from kiwi_catalog.a2a.binding_claims import catalog_public_origin, jwk_thumbprint
 from kiwi_catalog.agent_catalog.sqlite_repository import new_catalog_agent_id, upsert_catalog_agent
 from kiwi_catalog.api.app import create_catalog_app
-from kiwi_catalog.core.errors import PermissionDenied
+from kiwi_catalog.api.handlers.cloud_binding import _begin_immediate
+from kiwi_catalog.core.errors import ConflictError, PermissionDenied
 from kiwi_catalog.db.session import db_session
 
 ADMIN_TOKEN = "admin-token-m3"
@@ -598,6 +600,37 @@ class CatalogPublicOriginTest(unittest.TestCase):
             with self.subTest(origin=raw):
                 with self.assertRaises(PermissionDenied):
                     catalog_public_origin({"KIWI_CATALOG_PUBLIC_ORIGIN": raw})
+
+
+class BeginImmediateMappingTest(unittest.TestCase):
+    """BEGIN IMMEDIATE 忙锁 → 可重试 409；其余 OperationalError（readonly 库、
+    磁盘 I/O 等）不是并发竞争，必须原样上抛，不得误报成"可重试的并发冲突"。"""
+
+    def test_busy_lock_maps_to_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "lock.sqlite")
+            holder = sqlite3.connect(path)
+            try:
+                holder.execute("BEGIN IMMEDIATE")
+                holder.execute("create table t(x)")
+                contender = sqlite3.connect(path, isolation_level=None)
+                try:
+                    contender.execute("pragma busy_timeout=0")
+                    with self.assertRaises(ConflictError):
+                        _begin_immediate(contender)
+                finally:
+                    contender.close()
+            finally:
+                holder.rollback()
+                holder.close()
+
+    def test_non_lock_operational_error_is_not_masked(self) -> None:
+        class _ReadOnlyConn:
+            def execute(self, _sql: str):
+                raise sqlite3.OperationalError("attempt to write a readonly database")
+
+        with self.assertRaises(sqlite3.OperationalError):
+            _begin_immediate(_ReadOnlyConn())  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":  # pragma: no cover
