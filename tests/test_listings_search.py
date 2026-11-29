@@ -185,6 +185,33 @@ class ListingsSearchTest(unittest.TestCase):
         _, payload = _call_http(self.app, "GET", "/v1/listings/search?tag=touch")
         self.assertEqual(len(payload["results"]), 2)
 
+    def test_chinese_brand_and_product_match_the_same_listing(self) -> None:
+        for sku, title in (
+            ("SCREW25", "得力（deli）螺丝刀套装25合一"),
+            ("TOOLBOX", "得力（deli）工具箱套装"),
+            ("OTHER", "其他品牌螺丝刀套装"),
+        ):
+            self._publish({"source_product_ref": sku, "title": title, "category": "工具"})
+
+        for query in ("得力 螺丝刀", "得力螺丝刀", "螺丝刀 得力", "DELI 螺丝刀"):
+            with self.subTest(query=query):
+                params = urllib.parse.urlencode({"q": query})
+                status, payload = _call_http(self.app, "GET", "/v1/listings/search?" + params)
+                self.assertEqual(status, 200, payload)
+                self.assertEqual([row["listing"]["source_product_ref"] for row in payload["results"]], ["SCREW25"])
+
+    def test_brand_field_matches_product_without_dropping_specs_or_literal_symbols(self) -> None:
+        self._publish({"brand": "博世", "title": "冲击钻（18V）套装", "source_product_ref": "DRILL"})
+        for query, expected in (
+            ("博世冲击钻", ["DRILL"]), ("博世 18V", ["DRILL"]), ("冲击钻套装", []),
+            ("博世 %", []), ("博世 _", []),
+        ):
+            with self.subTest(query=query):
+                params = urllib.parse.urlencode({"q": query})
+                status, payload = _call_http(self.app, "GET", "/v1/listings/search?" + params)
+                self.assertEqual(status, 200, payload)
+                self.assertEqual([r["listing"]["source_product_ref"] for r in payload["results"]], expected)
+
     def test_search_commercial_hints_json1_filters(self) -> None:
         self._seed()
         _, payload = _call_http(self.app, "GET", "/v1/listings/search?min_moq=50")

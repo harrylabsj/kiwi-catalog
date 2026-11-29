@@ -312,6 +312,20 @@ class MerchantPublicationsApiTest(unittest.TestCase):
         self.assertTrue(hit["published_at"])
         self.assertTrue(hit["updated_at"])
 
+    def test_brand_and_product_find_only_matching_published_titles(self) -> None:
+        title = "晨光 (M&G) 中性笔套装"
+        for label, action in ((title, "publish"), ("晨光文具盒", "publish"), ("晨光中性笔备用装", "draft")):
+            status, payload = self._create(self.cookie_a, _publish_body(label, action=action))
+            self.assertEqual(status, 200, payload)
+        status, payload = self._create(self.cookie_b, _publish_body("其他牌中性笔"))
+        self.assertEqual(status, 200, payload)
+
+        for query in ("晨光 中性笔", "晨光中性笔", "中性笔 晨光", "Ｍ＆Ｇ 中性笔"):
+            with self.subTest(query=query):
+                status, payload = self._search("q=" + query)
+                self.assertEqual(status, 200, payload)
+                self.assertEqual([row["title"] for row in payload["results"]], [title])
+
     def test_two_merchants_same_title_both_searchable(self) -> None:
         status, _ = self._create(self.cookie_a, _publish_body("同款保温杯"))
         self.assertEqual(status, 200)
