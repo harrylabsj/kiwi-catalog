@@ -483,6 +483,38 @@ class BuyerFollowsApiTest(unittest.TestCase):
         status, payload = self._updates(self.cookie_c)
         self.assertEqual(payload["updates"], [])
 
+    def test_stale_ack_token_after_unfollow_refollow_is_noop(self) -> None:
+        # 拉取签发 token 但不消费 → 取消关注 → 取消期间有新事件 → 重新关注
+        # （水位重置）。取消前签发的旧 token 必须作废：否则 ack 会把水位拉回
+        # 重关注之前，重放取消关注期间的公开事件（2026-11-29 验收修订）。
+        status, _ = self._follow(self.cookie_c, self.merchant_a)
+        self.assertEqual(status, 200)
+        status, _ = self._publish(self.cookie_a, "关注期事件")
+        self.assertEqual(status, 200)
+        status, payload = self._updates(self.cookie_c)
+        self.assertEqual(len(payload["updates"]), 1)
+        stale_token = payload["updates"][0]["ack_token"]
+        status, _ = self._unfollow(self.cookie_c, self.merchant_a)
+        self.assertEqual(status, 200)
+        status, _ = self._publish(self.cookie_a, "取消关注期间事件")
+        self.assertEqual(status, 200)
+        status, _ = self._follow(self.cookie_c, self.merchant_a)
+        self.assertEqual(status, 200)
+        status, _ = self._raw("POST", "/v1/me/follows/updates/ack",
+                              {"watermarks": {self.merchant_a: stale_token}}, self.cookie_c)
+        self.assertEqual(status, 200)
+        # 旧 token 是 no-op：水位保持在重关注时刻，取消关注期间的事件不重放
+        status, payload = self._updates(self.cookie_c)
+        self.assertEqual(payload["updates"], [])
+        # 新事件照常增量到达（不丢）
+        status, _ = self._publish(self.cookie_a, "重关注后事件")
+        self.assertEqual(status, 200)
+        status, payload = self._updates(self.cookie_c)
+        self.assertEqual(
+            [e["payload"]["title"] for m in payload["updates"] for e in m["events"]],
+            ["重关注后事件"],
+        )
+
     # ── 买家隔离 ────────────────────────────────────────────────────────────
 
     def test_buyers_are_isolated(self) -> None:

@@ -105,7 +105,9 @@ def follow_merchant(
 
     首次关注水位从关注时刻起（不补历史）；活跃重复关注只更新
     category/consent_version、**保留 last_seen_at**（不丢未读）；取消后重新
-    关注水位重置到重新关注时刻。
+    关注水位重置到重新关注时刻，并作废取消前签发的未消费 ack token（否则
+    旧 token 在重关注后仍能把水位推进到重关注之前，重放取消关注期间的
+    公开事件）。
     """
     now = now_iso()
     existing = get_follow(conn, buyer_subject=buyer_subject, merchant_id=merchant_id)
@@ -125,7 +127,7 @@ def follow_merchant(
     last_seen_at = _watermark_now() if reactivated else str(existing["last_seen_at"])
     conn.execute(
         "update buyer_follows set category = ?, consent_version = ?, status = 'active',"
-        " last_seen_at = ?, updated_at = ?"
+        " last_seen_at = ?, pending_seen_at = '', pending_ack_token = '', updated_at = ?"
         " where buyer_subject = ? and merchant_id = ?",
         (category, consent_version, last_seen_at, now, buyer_subject, merchant_id),
     )
@@ -142,7 +144,8 @@ def unfollow_merchant(
     if existing is None or str(existing["status"]) != "active":
         return False
     conn.execute(
-        "update buyer_follows set status = 'cancelled', updated_at = ?"
+        "update buyer_follows set status = 'cancelled', pending_seen_at = '',"
+        " pending_ack_token = '', updated_at = ?"
         " where buyer_subject = ? and merchant_id = ?",
         (now_iso(), buyer_subject, merchant_id),
     )
