@@ -40,6 +40,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from kiwi_catalog.core.errors import ConflictError, NotFoundError, ValidationError
+from kiwi_catalog.core.product_search import product_text_predicate
 from kiwi_catalog.db.session import decode_json, encode_json, now_iso
 from kiwi_catalog.services import merchant_public_events as events_service
 
@@ -1041,11 +1042,6 @@ class SearchQueryError(ValueError):
     """搜索 query 非法（fail-closed：未知键拒绝，不静默忽略）。"""
 
 
-def _like_escaped(term: str) -> str:
-    escaped = str(term).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return f"%{escaped}%"
-
-
 def _encode_cursor(updated_at: str, publication_id: str) -> str:
     return urllib.parse.quote(f"{updated_at}|{publication_id}", safe="")
 
@@ -1086,12 +1082,11 @@ def search_publications(
 
     q = str((query or {}).get("q") or "").strip()
     if q:
-        where.append(
-            "(title like ? escape '\\' or category like ? escape '\\'"
-            " or summary like ? escape '\\' or merchant_display_name like ? escape '\\')"
+        predicate, params = product_text_predicate(
+            conn, q, ("title", "category", "summary", "merchant_display_name"),
         )
-        pattern = _like_escaped(q)
-        values.extend([pattern, pattern, pattern, pattern])
+        where.append(predicate)
+        values.extend(params)
 
     category = str((query or {}).get("category") or "").strip()
     if category:

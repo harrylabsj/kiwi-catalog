@@ -31,6 +31,7 @@ import sqlite3
 import urllib.parse
 from typing import Any
 
+from kiwi_catalog.core.product_search import product_text_predicate
 from kiwi_catalog.listings.domain import (
     ACTIVE,
     ATTRIBUTE_PATH_SEGMENT_RE,
@@ -43,13 +44,6 @@ from kiwi_catalog.listings.domain import (
 # (updated_at, id)，STALE 行跨页不可达。新格式 "rank|updated_at|listing_id"
 # 与 encode_cursor（list-by-owner 用，其排序键就是 (updated_at, id)）分开。
 # 旧格式（2 段）解码时 rank=None → 谓词退化为旧行为。
-
-
-def _like_escaped(term: str) -> str:
-    """LIKE 通配符转义（审查 P2）：q 中的 % / _ / \\ 是 SQL LIKE 元字符——
-    不转义时 q="%" 匹配全表、q="a_" 匹配任意单字符后缀。配 escape '\\' 使用。"""
-    escaped = str(term).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return f"%{escaped}%"
 
 
 def _encode_search_cursor(freshness_state: str, updated_at: str, listing_id: str) -> str:
@@ -210,13 +204,11 @@ def search_listings(
         # precise source SKU/platform product id is part of its public
         # identity, so it must be searchable too; otherwise a buyer that
         # already has the SKU cannot resolve the listing by that exact id.
-        where.append(
-            "(title like ? escape '\\' or category like ? escape '\\'"
-            " or brand like ? escape '\\' or summary like ? escape '\\'"
-            " or source_product_ref like ? escape '\\')"
+        predicate, params = product_text_predicate(
+            conn, q, ("title", "category", "brand", "summary", "source_product_ref"),
         )
-        pattern = _like_escaped(q)
-        values.extend([pattern, pattern, pattern, pattern, pattern])
+        where.append(predicate)
+        values.extend(params)
 
     listing_type = str(query.get("listing_type") or "").strip()
     if listing_type:
