@@ -622,6 +622,8 @@ create table if not exists buyer_follows (
             check(status in ('active','cancelled')),
         consent_version text not null default '',
         last_seen_at text not null default '',
+        pending_seen_at text not null default '',
+        pending_ack_token text not null default '',
         created_at text not null,
         updated_at text not null,
         primary key (buyer_subject, merchant_id)
@@ -730,6 +732,7 @@ create table if not exists runtime_bindings (
         service_epoch integer not null,
         status text not null check(status in ('active','paused','revoked')),
         expires_at text not null default '',
+        last_signed_heartbeat_at text not null default '',
         created_at text not null,
         updated_at text not null,
         management_base_path text not null default '',
