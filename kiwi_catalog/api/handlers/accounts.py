@@ -414,6 +414,11 @@ def login(db_path: str | Path, payload: dict[str, Any]) -> dict[str, Any]:
         account = accounts_service.authenticate(conn, email, password)
         if account is None:
             raise AuthError("invalid email or password")
+        if str(account.get("status") or "") != "active":
+            # 停用账号（凭据已验证正确）：明确告知，而不是伪装成密码错误。
+            # 现有会话已在 resolve_session 处 fail-closed 删除，登录被拒后
+            # 商家不会再被门禁弹回登录页循环。
+            raise AuthError("账号已被停用，如有疑问请联系平台")
         if int(account.get("email_verified") or 0) != 1:
             raise AuthError("email not verified — check your inbox for the code")
         session_token = accounts_service.create_session(conn, int(account["account_id"]))

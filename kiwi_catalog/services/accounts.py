@@ -1017,7 +1017,12 @@ def dummy_verify_password(password: str) -> None:
 
 
 def authenticate(conn: sqlite3.Connection, email: str, password: str) -> dict[str, Any] | None:
-    """邮箱 + 密码校验；成功返回账号行 dict，失败返回 None。"""
+    """邮箱 + 密码校验；成功返回账号行 dict，失败返回 None。
+
+    非 active（停用）账号在凭据正确时也返回行，由调用方给出明确的"已停用"
+    错误——停用商家反复登不进却只看到"邮箱或密码不正确"会被误导成密码
+    问题。错误只在凭据正确时出现，不引入账号枚举面。
+    """
     row = conn.execute(
         "select * from merchant_accounts where email = ?",
         (str(email or "").strip().lower(),),
@@ -1026,8 +1031,6 @@ def authenticate(conn: sqlite3.Connection, email: str, password: str) -> dict[st
         dummy_verify_password(password)
         return None
     if not verify_password(str(password or ""), str(row["password_hash"])):
-        return None
-    if str(row["status"]) != "active":
         return None
     return dict(row)
 
