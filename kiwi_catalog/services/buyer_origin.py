@@ -38,6 +38,14 @@ from typing import Any
 from urllib.parse import urlsplit
 
 BUYER_SOURCE_UNKNOWN = "unknown"
+
+# WorkBuddy public asset IDs; do not persist arbitrary client-provided entry labels.
+_WORKBUDDY_BUYER_ENTRIES = frozenset({
+    "oe_37aed7f0a679e6d4",  # Kiwi 购物智能体
+    "oe_0b4f87f262be3fc6",  # Kiwi 采购智能体
+    "oe_6038d999d6308c6b",  # 网购助手专家
+    "os_b8010c654e343791",  # 网上购物助手技能
+})
 _BUYER_SOURCE_CAP = 64
 _SOURCE_RE = re.compile(r"[^a-z0-9._-]+")
 
@@ -129,6 +137,15 @@ def derive_buyer_source(headers: dict[str, str] | None) -> str:
     return BUYER_SOURCE_UNKNOWN
 
 
+def normalize_buyer_entry(value: Any, buyer_source: str) -> str:
+    """Accept only known entry/channel pairs; this is self-reported, not authentication."""
+    if buyer_source == "workbuddy" and isinstance(value, str) and value in _WORKBUDDY_BUYER_ENTRIES:
+        return value
+    if buyer_source == "hermes" and value == "kiwi-shopping":
+        return "kiwi-shopping"
+    return ""
+
+
 def buyer_source_from_payload(payload: dict[str, Any] | None) -> str:
     """从 transport 合并后的 payload 读取/派生渠道标签。
 
@@ -156,5 +173,6 @@ __all__ = [
     "BUYER_SOURCE_UNKNOWN",
     "buyer_source_from_payload",
     "derive_buyer_source",
+    "normalize_buyer_entry",
     "normalize_buyer_source",
 ]

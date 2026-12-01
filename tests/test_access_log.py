@@ -31,6 +31,7 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -38,8 +39,7 @@ from unittest import mock
 from kiwi_catalog.api.app import create_catalog_app
 from kiwi_catalog.api import app as app_module
 from kiwi_catalog.db.session import open_connection
-from kiwi_catalog.services import access_log
-
+from kiwi_catalog.services import access_log, buyer_search_events
 ADMIN_TOKEN = "test-admin"
 OWNER_SECRET = "fixture-only-owner-key-example-2026"
 
@@ -99,6 +99,43 @@ def _call_http(
         except json.JSONDecodeError:
             payload = {"_raw": chunks.decode()}
     return start.get("status", 500), payload
+
+
+def _check_entry_attribution(test: unittest.TestCase, db_path, search) -> None:
+    # Each case uses the same buyer to prove entry attribution is independent of identity.
+    cases = (
+        ("/v1/agents/search", "workbuddy", "oe_37aed7f0a679e6d4", "oe_37aed7f0a679e6d4"),
+        ("/v1/agents/search", "workbuddy", "oe_0b4f87f262be3fc6", "oe_0b4f87f262be3fc6"),
+        ("/v1/listings/search", "workbuddy", "oe_6038d999d6308c6b", "oe_6038d999d6308c6b"),
+        ("/v1/merchant-publications/search", "workbuddy", "os_b8010c654e343791", "os_b8010c654e343791"),
+        ("/v1/listings/search", "hermes", "kiwi-shopping", "kiwi-shopping"),
+        ("/v1/agent-catalog/agents/search", "workbuddy", "os_b8010c654e343791", "os_b8010c654e343791"),
+        ("/v1/listings/search", "workbuddy", "unrecognized secret text", ""),
+        ("/v1/listings/search", "workbuddy", None, ""),
+        ("/v1/agents/search", "web", "oe_37aed7f0a679e6d4", ""),
+        ("/v1/agents/search", "hermes", "oe_37aed7f0a679e6d4", ""),
+    )
+    for i, (path, source, header, _) in enumerate(cases):
+        headers = {"X-Buyer-Id": "synthetic-buyer", "X-Buyer-Source": source}
+        if header is not None:
+            headers["X-Buyer-Entry"] = header
+        with test.subTest(path=path, entry=header, source=source):
+            test.assertEqual(search(f"{path}?q=fixture-{i}", headers), 200)
+    with closing(open_connection(db_path)) as conn:
+        logs = access_log.list_access_log(conn, surface=access_log.SURFACE_BUYER_SEARCH)
+        events = buyer_search_events.list_recent_search_events(conn)
+    logs_by_query = {json.loads(row["query_summary"])["q"]: row for row in logs}
+    events_by_query = {event["query"]: event for event in events}
+    test.assertEqual(len(logs), len(cases))
+    test.assertEqual(len(events), len(cases) - 1)  # publications are in access_log only
+    test.assertEqual(len({row["actor_key"] for row in logs}), 1)
+    for i, (path, source, _, entry) in enumerate(cases):
+        keyword = f"fixture-{i}"
+        log = logs_by_query[keyword]
+        test.assertEqual((log["path"], log["buyer_source"], log["buyer_entry"]), (path, source, entry))
+        if path != "/v1/merchant-publications/search":
+            event = events_by_query[keyword]
+            test.assertEqual((event["buyer_source"], event["buyer_entry"]), (source, entry))
 
 
 def _has_fastapi() -> bool:
@@ -605,6 +642,11 @@ class AccessLogMiddlewareFallbackTest(unittest.TestCase):
         summary = json.loads(row["query_summary"])
         self.assertEqual(summary["q"], "tea")
 
+    def test_search_entry_attribution(self) -> None:
+        _check_entry_attribution(
+            self, self.db_path, lambda path, headers: _call_http(self.app, "GET", path, headers=headers)[0]
+        )
+
     def test_buyer_search_with_identity(self) -> None:
         _call_http(
             self.app, "GET", "/v1/agents/search",
@@ -702,6 +744,14 @@ class AccessLogMiddlewareFastApiTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["actor_kind"], access_log.ACTOR_ANONYMOUS)
         self.assertEqual(json.loads(rows[0]["query_summary"])["q"], "tea")
+
+    def test_search_entry_attribution(self) -> None:
+        from fastapi.testclient import TestClient
+
+        with TestClient(self.app) as client:
+            _check_entry_attribution(
+                self, self.db_file, lambda path, headers: client.get(path, headers=headers).status_code
+            )
 
     def test_search_result_count_extracted(self) -> None:
         """FastAPI 中间件从响应体提取 result_count（len(results)）。"""

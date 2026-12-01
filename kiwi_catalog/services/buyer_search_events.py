@@ -26,6 +26,7 @@ import os
 import sqlite3
 
 from kiwi_catalog.db.session import now_iso
+from kiwi_catalog.services.buyer_origin import normalize_buyer_entry
 
 #: 默认保留最近 2 万条（原 5000 条）。运营需要更长的逐条追溯窗口时，用 env
 #: ``KIWI_CATALOG_BUYER_SEARCH_EVENT_RETENTION`` 调大（上限 20 万，防误配把
@@ -106,6 +107,7 @@ def record_search_event(
     *,
     search_type: str,
     buyer_source: str = "",
+    buyer_entry: str = "",
     query: str = "",
     filters: dict | None = None,
     result_count: int = 0,
@@ -119,12 +121,13 @@ def record_search_event(
     """
     rowid = conn.execute(
         "insert into buyer_search_events"
-        " (search_type, buyer_source, query, filters_json, result_count,"
+        " (search_type, buyer_source, buyer_entry, query, filters_json, result_count,"
         "  result_summary_json, created_at)"
-        " values (?, ?, ?, ?, ?, ?, ?)",
+        " values (?, ?, ?, ?, ?, ?, ?, ?)",
         (
             str(search_type or "")[:32],
             str(buyer_source or "")[:64],
+            normalize_buyer_entry(buyer_entry, buyer_source),
             str(query or "")[:_QUERY_CAP],
             _bounded_json(filters or {}, _FILTERS_CAP),
             int(result_count or 0),
@@ -158,7 +161,7 @@ def _serialize_event_rows(rows) -> list[dict]:
 
 
 _EVENT_COLUMNS = (
-    "select event_id, search_type, buyer_source, query, filters_json, result_count,"
+    "select event_id, search_type, buyer_source, buyer_entry, query, filters_json, result_count,"
     " result_summary_json, created_at from buyer_search_events"
 )
 

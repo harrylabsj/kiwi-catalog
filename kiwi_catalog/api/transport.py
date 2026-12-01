@@ -8,7 +8,7 @@ from urllib.parse import quote
 BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 AUTH_TRANSPORT_FIELDS = frozenset({"_auth_token", "_binding_jws", "_origin", "_referer"})
 COMMON_TRANSPORT_FIELDS = AUTH_TRANSPORT_FIELDS | frozenset({
-    "_cookie", "_buyer_id", "_buyer_source", "_client_ip",
+    "_cookie", "_buyer_id", "_buyer_source", "_buyer_entry", "_client_ip",
 })
 INQUIRY_ONLY_FIELDS = frozenset({"_raw_inquiry_body_b64", "_inquiry_headers"})
 SERVER_PAYLOAD_FIELDS = COMMON_TRANSPORT_FIELDS | INQUIRY_ONLY_FIELDS

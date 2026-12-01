@@ -254,13 +254,14 @@ def _record_listing_search_event(
     conn: Any,
     query: dict[str, Any],
     results: list[dict[str, Any]],
-    buyer_source: str = "",
+    auth_payload: dict[str, Any] | None,
 ) -> None:
     """买家搜 listing 埋点（运营数据源）：query/filters + 返回摘要（前 N 条）。"""
     buyer_search_events.record_search_event(
         conn,
         search_type="listing",
-        buyer_source=buyer_source,
+        buyer_source=buyer_origin.buyer_source_from_payload(auth_payload),
+        buyer_entry=(auth_payload or {}).get("_buyer_entry", ""),
         query=str(query.get("q") or ""),
         filters={
             k: query[k] for k in _LISTING_SEARCH_FILTER_KEYS if str(query.get(k) or "").strip()
@@ -324,7 +325,7 @@ def v1_search_listings(
             conn,
             normalized,
             results,
-            buyer_origin.buyer_source_from_payload(auth_payload),
+            auth_payload,
         )
         return {
             "ok": True,

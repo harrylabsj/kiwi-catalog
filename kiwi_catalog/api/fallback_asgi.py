@@ -28,7 +28,7 @@ from urllib.parse import parse_qs
 from kiwi_catalog.a2a import card_store
 from kiwi_catalog.api import auth as api_auth
 from kiwi_catalog.api.ip_trust import resolve_asgi_client_ip
-from kiwi_catalog.services.buyer_origin import derive_buyer_source
+from kiwi_catalog.services.buyer_origin import derive_buyer_source, normalize_buyer_entry
 from kiwi_catalog.api.limits import (
     INQUIRY_TRANSPORT_KEYS,
     decode_request_body,
@@ -209,7 +209,10 @@ class MarketplaceASGIApp:
             if buyer_id:
                 payload["_buyer_id"] = buyer_id
             # 渠道来源（运营归因，schema v53）：只落归一化标签，原始头不出传输层。
-            payload["_buyer_source"] = derive_buyer_source(headers)
+            buyer_source = derive_buyer_source(headers)
+            payload["_buyer_source"] = buyer_source
+            if access_log.classify_surface(method, path) == access_log.SURFACE_BUYER_SEARCH:
+                payload["_buyer_entry"] = normalize_buyer_entry(headers.get("x-buyer-entry"), buyer_source)
             # 客户端 IP（公开读与账号/设备限流的 per-IP 分桶，审查 P3-06 / C-M2）：
             # 仅可信代理（默认回环）时采信 XFF；直连对端非可信代理则忽略 XFF，
             # 用直连对端——直连客户端伪造 XFF 无法轮换 IP 绕过限流。
