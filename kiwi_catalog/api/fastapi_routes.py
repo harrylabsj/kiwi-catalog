@@ -50,7 +50,7 @@ from kiwi_catalog.api.transport import (
 from kiwi_catalog.api.ip_trust import resolve_asgi_client_ip
 from kiwi_catalog.api.extensions import run_fastapi_hooks
 from kiwi_catalog.api.route_matching import route_shape
-from kiwi_catalog.services.buyer_origin import derive_buyer_source
+from kiwi_catalog.services.buyer_origin import derive_buyer_source, normalize_buyer_entry
 from kiwi_catalog.api.route_table import (
     _activate_card_publication,
     _claim_catalog_agent,
@@ -388,9 +388,11 @@ def register_fastapi_routes(app: Any, db_path: str | Path) -> None:
         buyer_id = request.headers.get("x-buyer-id", "")
         if buyer_id:
             payload["_buyer_id"] = buyer_id
-        payload["_buyer_source"] = derive_buyer_source(
-            {str(key).lower(): str(value) for key, value in request.headers.items()}
-        )
+        headers = dict(request.headers)
+        buyer_source = derive_buyer_source(headers)
+        payload["_buyer_source"] = buyer_source
+        if access_log_service.classify_surface(request.method, request.url.path) == access_log_service.SURFACE_BUYER_SEARCH:
+            payload["_buyer_entry"] = normalize_buyer_entry(headers.get("x-buyer-entry"), buyer_source)
         payload["_client_ip"] = resolve_asgi_client_ip(request.scope)
         return payload
 

@@ -77,6 +77,32 @@ class SchemaCompletenessTest(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, expected):
                         open_connection(db, migrate=migrate)
 
+    def test_v62_search_attribution_migration_leaves_existing_rows_untagged(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            db = Path(root) / "catalog.sqlite"
+            with closing(open_connection(db)) as conn, conn:
+                conn.execute("alter table buyer_search_events drop column buyer_entry")
+                conn.execute("alter table access_log drop column buyer_entry")
+                _set_schema_user_version(conn, 62)
+                conn.execute(
+                    "insert into buyer_search_events(search_type, buyer_source, query, created_at)"
+                    " values ('agent', 'workbuddy', 'legacy tea', ?)", (_TS,)
+                )
+                conn.execute(
+                    "insert into access_log(occurred_at, method, path, surface, buyer_source,"
+                    " actor_kind, actor_key, ip_prefix, user_agent, query_summary, target_id)"
+                    " values (?, 'GET', '/v1/agents/search', 'buyer_search', 'workbuddy',"
+                    " 'buyer', '', '', '', ?, '')", (_TS, '{"q": "legacy tea"}')
+                )
+            with closing(open_connection(db)) as conn:
+                self.assertEqual(schema_user_version(conn), migrations_mod.CURRENT_SCHEMA_VERSION)
+                self.assertEqual(tuple(conn.execute(
+                    "select buyer_source, buyer_entry, query from buyer_search_events"
+                ).fetchone()), ("workbuddy", "", "legacy tea"))
+                self.assertEqual(tuple(conn.execute(
+                    "select buyer_source, buyer_entry, query_summary from access_log"
+                ).fetchone()), ("workbuddy", "", '{"q": "legacy tea"}'))
+
     def test_valid_old_schema_upgrades_without_requiring_future_columns(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             db = Path(root) / "catalog.sqlite"

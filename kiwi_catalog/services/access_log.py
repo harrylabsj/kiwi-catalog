@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from kiwi_catalog.db.session import db_session, now_iso
-from kiwi_catalog.services.buyer_origin import derive_buyer_source
+from kiwi_catalog.services.buyer_origin import derive_buyer_source, normalize_buyer_entry
 
 # ── surface 词表（六分类；运营端以此为单一来源）──────────────────────────────
 SURFACE_BUYER_SEARCH = "buyer_search"
@@ -413,6 +413,7 @@ def record_access(
     surface: str,
     actor_kind: str,
     buyer_source: str = "",
+    buyer_entry: str = "",
     actor_key: str = "",
     ip_prefix: str = "",
     user_agent: str = "",
@@ -431,16 +432,17 @@ def record_access(
     try:
         rowid = conn.execute(
             "insert into access_log"
-            " (occurred_at, method, path, surface, buyer_source, actor_kind,"
+            " (occurred_at, method, path, surface, buyer_source, buyer_entry, actor_kind,"
             "  actor_key, ip_prefix, user_agent, query_summary, target_id, status,"
             "  result_count, latency_ms)"
-            " values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 occurred_at or now_iso(),
                 str(method or "")[:_METHOD_CAP],
                 str(path or "")[:_PATH_CAP],
                 str(surface or ""),
                 str(buyer_source or "")[:64],
+                normalize_buyer_entry(buyer_entry, buyer_source) if surface == SURFACE_BUYER_SEARCH else "",
                 str(actor_kind or ""),
                 str(actor_key or ""),
                 str(ip_prefix or ""),
@@ -502,6 +504,7 @@ def record_http_access(
                 surface=surface,
                 actor_kind=actor_kind,
                 buyer_source=buyer_source,
+                buyer_entry=headers.get("x-buyer-entry", ""),
                 actor_key=actor_key,
                 ip_prefix=ip_prefix,
                 user_agent=user_agent,
@@ -531,7 +534,7 @@ def list_access_log(
     limit = max(1, min(int(limit or 100), 500))
     cutoff = (datetime.now(UTC) - timedelta(days=days)).replace(microsecond=0).isoformat()
     sql = (
-        "select id, occurred_at, method, path, surface, buyer_source, actor_kind,"
+        "select id, occurred_at, method, path, surface, buyer_source, buyer_entry, actor_kind,"
         " actor_key, ip_prefix, user_agent, query_summary, target_id, status,"
         " result_count, latency_ms from access_log where occurred_at >= ?"
     )
