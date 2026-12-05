@@ -192,6 +192,10 @@ class FetchLimitError(FetchError):
     """Raised when a response exceeds size/depth/node limits."""
 
 
+class SignedA2ATimeout(FetchError):
+    """The signed A2A request ran out of time."""
+
+
 # ── IP validation ─────────────────────────────────────────────────────────────
 
 
@@ -806,11 +810,22 @@ class ProfileFetcher:
         if scheme != "https":
             raise SSRFBlockError("HTTPS is required")
         _validate_port(port, self._policy.allowed_ports)
-        deadline = _time.monotonic() + _MAX_FETCH_DURATION_SECONDS
-        verified_ip = _resolve_and_validate(hostname, port, deadline=deadline)
-        return self._make_request(url, str(verified_ip), hostname, port, None, None, _time.time(),
-                                  method="POST", data=body, timeout=min(float(timeout), self._timeout),
-                                  redirect_limit=0, deadline=deadline, signed_headers=headers)
+        budget = min(float(timeout), self._timeout, _MAX_FETCH_DURATION_SECONDS)
+        deadline = _time.monotonic() + budget
+        try:
+            verified_ip = _resolve_and_validate(hostname, port, deadline=deadline)
+            return self._make_request(url, str(verified_ip), hostname, port, None, None, _time.time(),
+                                      method="POST", data=body, timeout=budget,
+                                      redirect_limit=0, deadline=deadline, signed_headers=headers)
+        except SSRFBlockError:
+            raise
+        except (FetchError, OSError) as exc:
+            cause = exc.__cause__ or exc
+            if isinstance(cause, urllib.error.URLError):
+                cause = cause.reason
+            if _time.monotonic() >= deadline or isinstance(cause, TimeoutError):
+                raise SignedA2ATimeout("signed A2A request timed out") from exc
+            raise
 
     def _fetch(
         self,

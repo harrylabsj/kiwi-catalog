@@ -40,7 +40,7 @@ from kiwi_catalog.api.app import create_catalog_app
 from kiwi_catalog.api.fallback_asgi import MarketplaceASGIApp
 from kiwi_catalog.api.route_table import all_routes, resolve_route
 from kiwi_catalog.db.session import db_session
-from kiwi_catalog.discovery.fetcher import FetchError, FetchResult, ProfileFetcher
+from kiwi_catalog.discovery.fetcher import FetchError, FetchResult, ProfileFetcher, SignedA2ATimeout
 from kiwi_catalog.services import public_inquiry_consent as policy
 
 LOG_NAME = "kiwi_catalog.api.handlers.public_inquiry"
@@ -212,9 +212,9 @@ class PublicInquiryRelayHardeningTest(unittest.TestCase):
                fetch=None):
         inner = fetch or _echo_fetch()
 
-        def _recording_fetcher(target: str, raw_bytes: bytes, headers: dict[str, str]) -> FetchResult:
+        def _recording_fetcher(target: str, raw_bytes: bytes, headers: dict[str, str], **options) -> FetchResult:
             self.calls.append((target, raw_bytes, dict(headers)))
-            return inner(target, raw_bytes, headers)
+            return inner(target, raw_bytes, headers, **options)
 
         app = self._app_on_stack(stack)
         with unittest.mock.patch.object(ProfileFetcher, "post_signed_a2a", side_effect=_recording_fetcher):
@@ -335,6 +335,31 @@ class PublicInquiryRelayHardeningTest(unittest.TestCase):
                     self.assertIn("error", payload)
 
     # ── F-2 ─────────────────────────────────────────────────────────────
+    def test_collection_qr_gets_longer_budget_and_sanitized_timeout(self) -> None:
+        message = json.loads(_inquiry_body())
+        message["params"]["message"]["parts"] = [{"data": {"knp_envelope": {
+            "protocol_version": "1.0", "actor": "buyer", "action": "inquiry",
+            "payload": {"type": "inquiry", "subject": {"kiwi_alipay_collection_qr": {"version": 1}}},
+        }}}]
+        raw = json.dumps(message).encode()
+
+        def slow_peer(target, raw_bytes, headers, *, timeout):
+            self.assertEqual(raw_bytes, raw)
+            self.assertEqual(timeout, 24.0)
+            raise SignedA2ATimeout(f"timed out behind {target}")
+
+        for stack in ("fastapi", "fallback"):
+            with self.subTest(stack=stack):
+                with self.assertLogs(LOG_NAME, level="WARNING") as logs:
+                    status, payload, headers = self._relay(stack, raw, fetch=slow_peer)
+                self.assertEqual(status, 504, payload)
+                self.assertEqual(headers.get("cache-control"), "no-store")
+                self.assertNotIn("sharecode", json.dumps(payload) + "\n".join(logs.output))
+
+        message["params"]["message"]["parts"][0]["data"]["knp_envelope"]["action"] = "rfq"
+        status, _, _ = self._relay("fallback", json.dumps(message).encode(), fetch=_echo_fetch())
+        self.assertEqual(status, 200)
+
     def test_f2_relay_failure_body_is_strictly_fixed_with_no_store(self) -> None:
         for stack in ("fastapi", "fallback"):
             with self.subTest(stack=stack):

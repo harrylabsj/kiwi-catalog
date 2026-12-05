@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import time
 import unittest
+import urllib.error
 from unittest.mock import patch
 
-from kiwi_catalog.discovery.fetcher import FetchError, FetchResult, ProfileFetcher
+from kiwi_catalog.discovery.fetcher import FetchError, FetchResult, ProfileFetcher, SignedA2ATimeout
 from kiwi_catalog.discovery.trust import TrustPolicy
 
 
@@ -20,6 +22,28 @@ class PublicInquiryTransportTest(unittest.TestCase):
         self.assertEqual(send.call_args.kwargs["data"], body)
         self.assertEqual(send.call_args.kwargs["signed_headers"], headers)
         self.assertEqual(send.call_args.kwargs["redirect_limit"], 0)
+
+    def test_signed_timeout_is_shared_across_dns_and_request_and_classified(self) -> None:
+        fetcher = ProfileFetcher(TrustPolicy.defaults(), timeout=24.0)
+        headers = {"content-type": "application/json", "content-digest": "x",
+                   "signature": "x", "signature-input": "x"}
+
+        def expired(*args, **kwargs):
+            try:
+                raise urllib.error.URLError(TimeoutError())
+            except urllib.error.URLError as error:
+                raise FetchError("upstream details") from error
+
+        started = time.monotonic()
+        with patch("kiwi_catalog.discovery.fetcher._resolve_and_validate", return_value="8.8.8.8") as resolve, \
+             patch.object(fetcher, "_make_request", side_effect=expired) as send:
+            with self.assertRaises(SignedA2ATimeout):
+                fetcher.post_signed_a2a("https://shop.example/a2a", b"{}", headers, timeout=24.0)
+        self.assertEqual(send.call_args.kwargs["timeout"], 24.0)
+        deadline = resolve.call_args.kwargs["deadline"]
+        self.assertEqual(send.call_args.kwargs["deadline"], deadline)
+        self.assertGreaterEqual(deadline, started + 24.0)
+        self.assertLessEqual(deadline, time.monotonic() + 24.0)
 
     def test_rejects_unsigned_credentials_and_header_injection(self) -> None:
         fetcher = ProfileFetcher(TrustPolicy.defaults())
