@@ -820,7 +820,7 @@ class ProfileFetcher:
         except SSRFBlockError:
             raise
         except (FetchError, OSError) as exc:
-            cause = exc.__cause__ or exc
+            cause: BaseException | str = exc.__cause__ or exc
             if isinstance(cause, urllib.error.URLError):
                 cause = cause.reason
             if _time.monotonic() >= deadline or isinstance(cause, TimeoutError):
