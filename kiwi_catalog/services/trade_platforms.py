@@ -43,7 +43,6 @@ _DOMAIN_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
     r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
-_PLACEHOLDER_RE = re.compile(r"\{[^}]*\}")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _PRODUCT_ID_RE = re.compile(r"^[1-9][0-9]*$")
 _MAX_TEMPLATE = 512
@@ -117,8 +116,14 @@ def _clean_template(value: Any, domain: str) -> str:
         raise ValidationError(f"链接模板最多 {_MAX_TEMPLATE} 个字符")
     if _CONTROL_RE.search(text):
         raise ValidationError("链接模板不能包含控制字符")
-    placeholders = set(_PLACEHOLDER_RE.findall(text))
-    if placeholders != {"{id}"}:
+    # Each closing brace terminates the placeholder started by the first
+    # opening brace in that segment.
+    placeholders = {
+        segment.partition("{")[2]
+        for segment in text.split("}")[:-1]
+        if "{" in segment
+    }
+    if placeholders != {"id"}:
         raise ValidationError(
             "链接模板必须包含且只包含 {id} 占位符（例：https://shop.example.com/item/{id}）"
         )

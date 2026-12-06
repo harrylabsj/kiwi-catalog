@@ -227,8 +227,10 @@ class DeadlineTests(unittest.TestCase):
                 capture_output=True,
             )
             server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server.minimum_version = ssl.TLSVersion.TLSv1_2
             server.load_cert_chain(cert, key)
             client = ssl.create_default_context(cafile=str(cert))
+            client.minimum_version = ssl.TLSVersion.TLSv1_2
             self.assertTrue(client.check_hostname)
             self.assertEqual(client.verify_mode, ssl.CERT_REQUIRED)
             untrusted = WireServer(server)
