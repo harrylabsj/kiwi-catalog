@@ -39,7 +39,7 @@ from kiwi_catalog.api.handlers import runtime_keepalive as runtime_keepalive_han
 from kiwi_catalog.api.handlers import public_merchant as public_merchant_handlers
 from kiwi_catalog.api.handlers import service_status as service_status_handlers
 from kiwi_catalog.api.handlers import trade_platforms as trade_platforms_handlers
-from kiwi_catalog.api.limits import decode_request_body, max_request_body_bytes
+from kiwi_catalog.api.limits import RequestBodyError, decode_request_body, max_request_body_bytes
 from kiwi_catalog.api.transport import (
     BODY_METHODS,
     RESPONSE_META_FIELDS,
@@ -113,7 +113,6 @@ from kiwi_catalog.api.route_table import (
     extension_routes,
     resolve_route,
 )
-from kiwi_catalog.core.errors import PayloadTooLargeError, ValidationError
 from kiwi_catalog.services import access_log as access_log_service
 
 # ── FastAPI dual-stack (phase 3 follow-up) ─────────────────────────────────
@@ -250,10 +249,10 @@ def register_fastapi_routes(app: Any, db_path: str | Path) -> None:
                 result_count=final_result_count,
             )
 
-        def _request_error(status: int, error: str) -> Any:
+        def _request_error(error: RequestBodyError) -> Any:
             nonlocal final_status
-            final_status = status
-            return JSONResponse({"ok": False, "error": error}, status_code=status, headers=SECURITY_HEADERS)
+            final_status = error.status
+            return JSONResponse({"ok": False, "error": error.value}, status_code=error.status, headers=SECURITY_HEADERS)
 
         try:
             # Resolve routing before parsing, including native extension hooks
@@ -271,21 +270,19 @@ def register_fastapi_routes(app: Any, db_path: str | Path) -> None:
                 except ValueError:
                     content_length = 0
                 if content_length > maximum:
-                    return _request_error(413, "request body is too large")
+                    return _request_error(RequestBodyError.TOO_LARGE)
                 chunks: list[bytes] = []
                 total = 0
                 async for chunk in request.stream():
                     total += len(chunk)
                     if total > maximum:
-                        return _request_error(413, "request body is too large")
+                        return _request_error(RequestBodyError.TOO_LARGE)
                     chunks.append(chunk)
                 body = b"".join(chunks) or b"{}"
-                try:
-                    request.state.catalog_payload = decode_request_body(body)
-                except PayloadTooLargeError as exc:
-                    return _request_error(413, str(exc))
-                except ValidationError as exc:
-                    return _request_error(400, str(exc))
+                decoded = decode_request_body(body)
+                if isinstance(decoded, RequestBodyError):
+                    return _request_error(decoded)
+                request.state.catalog_payload = decoded
                 # stream() 已消费——把缓存 body 塞回 receive，让 FastAPI 依赖正常解析
                 async def _receive() -> dict[str, Any]:
                     return {"type": "http.request", "body": body, "more_body": False}

@@ -308,17 +308,29 @@ class FastApiDualStackTest(unittest.TestCase):
         """审查 P2：FastAPI 栈补齐 body 大小/深度上限（此前无限制）。"""
         from fastapi.testclient import TestClient
 
-        with TestClient(self.app) as client:
-            # 深嵌套 body → 400（validate_payload 深度上限 16；嵌套数组先被
-            # 「must be an object」拦截，与 fallback 检查顺序一致）
-            deep = '{"a":' * 20 + "1" + "}" * 20
-            resp = client.post(
-                "/v1/agents/register",
-                content=deep,
-                headers={"content-type": "application/json"},
-            )
-            self.assertEqual(resp.status_code, 400, resp.text)
-            self.assertIn("nesting", resp.json()["error"])
+        deep = '{"a":' * 20 + "1" + "}" * 20
+        cases = (
+            (b"\xff", 400, "invalid JSON request body"),
+            ("[]", 400, "JSON request body must be an object"),
+            (deep, 400, "JSON request body nesting must be <= 16"),
+            ('{"value":"' + "x" * 1024 + '"}', 413, "request body is too large"),
+        )
+        fallback = TestClient(app_module.MarketplaceASGIApp(self.db_file))
+        self.addCleanup(fallback.close)
+        with (
+            TestClient(self.app) as fastapi,
+            mock.patch.dict(os.environ, {"KIWI_CATALOG_MAX_REQUEST_BODY_BYTES": "1024"}),
+        ):
+            for client in (fastapi, fallback):
+                for content, status, error in cases:
+                    with self.subTest(stack=type(client.app).__name__, error=error):
+                        response = client.post(
+                            "/v1/agents/register",
+                            content=content,
+                            headers={"content-type": "application/json"},
+                        )
+                        self.assertEqual(response.status_code, status, response.text)
+                        self.assertEqual(response.json(), {"ok": False, "error": error})
 
     def test_get_etag_and_304_match_fallback(self) -> None:
         """审查 P2：GET 200 带 etag；显式 If-None-Match 匹配 → 304。"""

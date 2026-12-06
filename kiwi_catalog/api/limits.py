@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+from enum import StrEnum
 from typing import Any
 
 from kiwi_catalog.api.transport import INQUIRY_TRANSPORT_KEYS as INQUIRY_TRANSPORT_KEYS
@@ -28,7 +29,26 @@ MAX_JSON_DEPTH = 16
 MAX_JSON_ITEMS = 1000
 MAX_JSON_STRING_CHARS = 65536
 MAX_JSON_NODES = 10000
-JSON_DEPTH_ERROR = f"JSON request body nesting must be <= {MAX_JSON_DEPTH}"
+
+
+class RequestBodyError(StrEnum):
+    """Fixed client-facing errors for body parsing and resource limits."""
+
+    TOO_LARGE = "request body is too large"
+    INVALID_JSON = "invalid JSON request body"
+    NOT_OBJECT = "JSON request body must be an object"
+    UNSUPPORTED_VALUES = "JSON request body contains unsupported values"
+    TOO_DEEP = f"JSON request body nesting must be <= {MAX_JSON_DEPTH}"
+    TOO_MANY_VALUES = f"JSON request body must contain at most {MAX_JSON_NODES} values"
+    STRING_TOO_LONG = f"JSON strings must be <= {MAX_JSON_STRING_CHARS} characters"
+    TOO_MANY_FIELDS = f"JSON objects must contain at most {MAX_JSON_ITEMS} fields"
+    INVALID_KEYS = "JSON object keys must be strings"
+    TOO_MANY_ITEMS = f"JSON arrays must contain at most {MAX_JSON_ITEMS} items"
+
+    @property
+    def status(self) -> int:
+        return 413 if self is RequestBodyError.TOO_LARGE else 400
+
 
 def max_request_body_bytes() -> int:
     # 本库 env 名优先，提取遗留的 SHOPPING_ 名兼容回退。
@@ -44,20 +64,30 @@ def max_request_body_bytes() -> int:
     return min(max(value, 1024), 16 * 1024 * 1024)
 
 
-def decode_request_body(raw: bytes) -> dict[str, Any]:
+def decode_request_body(raw: bytes) -> dict[str, Any] | RequestBodyError:
     try:
         payload = json.loads(raw.decode("utf-8") or "{}")
-    except RecursionError as exc:
-        raise ValidationError(JSON_DEPTH_ERROR) from exc
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValidationError("invalid JSON request body") from exc
+    except RecursionError:
+        return RequestBodyError.TOO_DEEP
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return RequestBodyError.INVALID_JSON
     if not isinstance(payload, dict):
-        raise ValidationError("JSON request body must be an object")
-    validate_payload(payload)
-    return payload
+        return RequestBodyError.NOT_OBJECT
+    error = _payload_error(payload)
+    return payload if error is None else error
 
 
 def validate_payload(payload: Any, *, skip_keys: frozenset[str] = frozenset()) -> None:
+    error = _payload_error(payload, skip_keys=skip_keys)
+    if error is RequestBodyError.TOO_LARGE:
+        raise PayloadTooLargeError(error.value)
+    if error is not None:
+        raise ValidationError(error.value)
+
+
+def _payload_error(
+    payload: Any, *, skip_keys: frozenset[str] = frozenset()
+) -> RequestBodyError | None:
     """Validate client JSON limits.
 
     ``skip_keys`` names top-level transport-injected fields that are not part of
@@ -80,38 +110,43 @@ def validate_payload(payload: Any, *, skip_keys: frozenset[str] = frozenset()) -
         visible_payload = {k: v for k, v in payload.items() if k not in skip_keys}
     try:
         encoded_size = len(json.dumps(visible_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-    except RecursionError as exc:
-        raise ValidationError(JSON_DEPTH_ERROR) from exc
-    except (TypeError, ValueError) as exc:
-        raise ValidationError("JSON request body contains unsupported values") from exc
+    except RecursionError:
+        return RequestBodyError.TOO_DEEP
+    except (TypeError, ValueError):
+        return RequestBodyError.UNSUPPORTED_VALUES
     if encoded_size > max_request_body_bytes():
-        raise PayloadTooLargeError("request body is too large")
+        return RequestBodyError.TOO_LARGE
 
     nodes = 0
 
-    def walk(value: Any, depth: int) -> None:
+    def walk(value: Any, depth: int) -> RequestBodyError | None:
         nonlocal nodes
         nodes += 1
         if nodes > MAX_JSON_NODES:
-            raise ValidationError(f"JSON request body must contain at most {MAX_JSON_NODES} values")
+            return RequestBodyError.TOO_MANY_VALUES
         if depth > MAX_JSON_DEPTH:
-            raise ValidationError(JSON_DEPTH_ERROR)
+            return RequestBodyError.TOO_DEEP
         if isinstance(value, str):
             if len(value) > MAX_JSON_STRING_CHARS:
-                raise ValidationError(f"JSON strings must be <= {MAX_JSON_STRING_CHARS} characters")
+                return RequestBodyError.STRING_TOO_LONG
         elif isinstance(value, dict):
             if len(value) > MAX_JSON_ITEMS:
-                raise ValidationError(f"JSON objects must contain at most {MAX_JSON_ITEMS} fields")
+                return RequestBodyError.TOO_MANY_FIELDS
             for key, child in value.items():
                 if not isinstance(key, str):
-                    raise ValidationError("JSON object keys must be strings")
+                    return RequestBodyError.INVALID_KEYS
                 if depth == 0 and key in skip_keys:
                     continue
-                walk(child, depth + 1)
+                error = walk(child, depth + 1)
+                if error is not None:
+                    return error
         elif isinstance(value, list):
             if len(value) > MAX_JSON_ITEMS:
-                raise ValidationError(f"JSON arrays must contain at most {MAX_JSON_ITEMS} items")
+                return RequestBodyError.TOO_MANY_ITEMS
             for child in value:
-                walk(child, depth + 1)
+                error = walk(child, depth + 1)
+                if error is not None:
+                    return error
+        return None
 
-    walk(payload, 0)
+    return walk(payload, 0)

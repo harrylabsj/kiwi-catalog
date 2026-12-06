@@ -31,6 +31,7 @@ from kiwi_catalog.api.ip_trust import resolve_asgi_client_ip
 from kiwi_catalog.services.buyer_origin import derive_buyer_source, normalize_buyer_entry
 from kiwi_catalog.api.limits import (
     INQUIRY_TRANSPORT_KEYS,
+    RequestBodyError,
     decode_request_body,
     max_request_body_bytes,
 )
@@ -41,7 +42,6 @@ from kiwi_catalog.api.transport import (
     redirect_location,
     strip_transport_fields,
 )
-from kiwi_catalog.core.errors import PayloadTooLargeError, ValidationError
 from kiwi_catalog.discovery.cache import compute_etag, etag_matches
 from kiwi_catalog.services import access_log
 
@@ -159,7 +159,9 @@ class MarketplaceASGIApp:
                 except ValueError:
                     content_length = 0
                 if content_length > maximum:
-                    await self._send_json(_capture_send, 413, {"ok": False, "error": "request body is too large"})
+                    await self._send_json(
+                        _capture_send, 413, {"ok": False, "error": RequestBodyError.TOO_LARGE.value}
+                    )
                     return
                 chunks: list[bytes] = []
                 body_size = 0
@@ -170,20 +172,19 @@ class MarketplaceASGIApp:
                     chunk = message.get("body", b"")
                     body_size += len(chunk)
                     if body_size > maximum:
-                        await self._send_json(_capture_send, 413, {"ok": False, "error": "request body is too large"})
+                        await self._send_json(
+                            _capture_send, 413, {"ok": False, "error": RequestBodyError.TOO_LARGE.value}
+                        )
                         return
                     chunks.append(chunk)
                     if not message.get("more_body", False):
                         break
                 raw_body = b"".join(chunks)
-                try:
-                    payload = strip_transport_fields(decode_request_body(raw_body), path=path)
-                except PayloadTooLargeError as exc:
-                    await self._send_json(_capture_send, 413, {"ok": False, "error": str(exc)})
+                decoded = decode_request_body(raw_body)
+                if isinstance(decoded, RequestBodyError):
+                    await self._send_json(_capture_send, decoded.status, {"ok": False, "error": decoded.value})
                     return
-                except ValidationError as exc:
-                    await self._send_json(_capture_send, 400, {"ok": False, "error": str(exc)})
-                    return
+                payload = strip_transport_fields(decoded, path=path)
             is_inquiry = (
                 method == "POST"
                 and path.startswith("/v1/agents/")

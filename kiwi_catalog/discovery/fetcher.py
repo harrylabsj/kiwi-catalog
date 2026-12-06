@@ -418,7 +418,12 @@ class _ProtectedHTTPSConnection(http.client.HTTPSConnection):
         # review 2-34：尊重 https_open 传入的 context（do_open 存在 self._context）；
         # 未提供时回落默认 context。此前每次新建默认 context——未来自定义 CA/
         # 策略配置会被静默丢弃，且每连接重复构建。
-        ctx = getattr(self, "_context", None) or ssl.create_default_context()
+        ctx = getattr(self, "_context", None)
+        if ctx is None:
+            ctx = ssl.create_default_context()
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        elif ctx.minimum_version < ssl.TLSVersion.TLSv1_2:
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         # SNI carries self.host (the original hostname); cert validation
         # is against that hostname, not the IP.
         self.sock = ctx.wrap_socket(self.sock, server_hostname=self.host,
