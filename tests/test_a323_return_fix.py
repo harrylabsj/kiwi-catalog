@@ -147,8 +147,10 @@ class MigrationOwnershipTest(unittest.TestCase):
 
         from kiwi_catalog.db.migrations import run_migrations
 
-        path = tempfile.mktemp(suffix="a323.sqlite")
-        conn = sqlite3.connect(path)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        conn = sqlite3.connect(f"{directory.name}/a323.sqlite")
+        self.addCleanup(conn.close)
         conn.execute("pragma busy_timeout = 5000")
         return conn, run_migrations
 
@@ -180,7 +182,6 @@ class MigrationOwnershipTest(unittest.TestCase):
             "select count(*) from sqlite_master where type='table' and name='scratch_a323'"
         ).fetchone()[0]
         self.assertEqual(scratch, 1)
-        conn.close()
 
     def test_outer_tx_success_commit_left_to_caller(self):
         conn, run = self._fresh()
@@ -190,7 +191,6 @@ class MigrationOwnershipTest(unittest.TestCase):
         conn.commit()  # caller 决定提交
         uv = conn.execute("pragma user_version").fetchone()[0]
         self.assertEqual(uv, CURRENT_SCHEMA_VERSION)
-        conn.close()
 
 
 if __name__ == "__main__":
