@@ -200,6 +200,16 @@ class DeadlineTests(unittest.TestCase):
         with mock.patch.object(f.http.client.HTTPResponse, "read1", None):
             self.assert_drip("body")
 
+    def test_discovery_rejects_weak_shared_tls_context_without_modifying_it(self):
+        context = ssl.create_default_context()
+        context.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
+        connection = f._ProtectedHTTPSConnection("localhost", "127.0.0.1", context=context)
+        with mock.patch.object(f.socket, "create_connection") as dial:
+            with self.assertRaisesRegex(ssl.SSLError, "requires TLS 1.2 or newer"):
+                connection.connect()
+        dial.assert_not_called()
+        self.assertEqual(context.minimum_version, ssl.TLSVersion.MINIMUM_SUPPORTED)
+
     def test_verified_tls_header_and_chunk(self):
         with tempfile.TemporaryDirectory() as directory:
             key = Path(directory) / "key.pem"
