@@ -397,12 +397,24 @@ class _ProtectedHTTPSConnection(http.client.HTTPSConnection):
     correct certificate and the TLS handshake verifies the logical identity.
     """
 
-    def __init__(self, host: str, verified_ip: str, *, lifecycle: _RequestLifecycle | None = None, **kwargs: Any) -> None:
+    _context: ssl.SSLContext  # initialized by HTTPSConnection
+
+    def __init__(
+        self, host: str, verified_ip: str, *, lifecycle: _RequestLifecycle | None = None,
+        context: ssl.SSLContext | None = None, **kwargs: Any,
+    ) -> None:
         self._ssrf_verified_ip = str(verified_ip)
         self._lifecycle = lifecycle
-        super().__init__(host, **kwargs)
+        super().__init__(host, context=context, **kwargs)
+        # Only harden a context created for this connection by HTTPSConnection.
+        # Keep any stricter default and never modify a caller's shared context.
+        if context is None and self._context.minimum_version < ssl.TLSVersion.TLSv1_2:
+            self._context.minimum_version = ssl.TLSVersion.TLSv1_2
 
     def connect(self) -> None:
+        ctx = self._context
+        if ctx.minimum_version < ssl.TLSVersion.TLSv1_2:
+            raise ssl.SSLError("Discovery HTTPS requires TLS 1.2 or newer")
         self.sock = socket.create_connection(
             (self._ssrf_verified_ip, self.port),
             self.timeout,
@@ -415,15 +427,6 @@ class _ProtectedHTTPSConnection(http.client.HTTPSConnection):
         if self._tunnel_host:  # type: ignore[attr-defined]
             self._tunnel()  # type: ignore[attr-defined]
 
-        # review 2-34：尊重 https_open 传入的 context（do_open 存在 self._context）；
-        # 未提供时回落默认 context。此前每次新建默认 context——未来自定义 CA/
-        # 策略配置会被静默丢弃，且每连接重复构建。
-        ctx = getattr(self, "_context", None)
-        if ctx is None:
-            ctx = ssl.create_default_context()
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        elif ctx.minimum_version < ssl.TLSVersion.TLSv1_2:
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         # SNI carries self.host (the original hostname); cert validation
         # is against that hostname, not the IP.
         self.sock = ctx.wrap_socket(self.sock, server_hostname=self.host,
