@@ -392,6 +392,9 @@ class ListingsBindingAuthTest(unittest.TestCase):
         )
         self.assertEqual(status, 200, payload)
         self.assertEqual(len(payload["results"]), 1)
+        self.assertEqual(payload["slots"]["used"], 1)
+        self.assertGreaterEqual(payload["slots"]["total"], 1)
+        self.assertIs(payload["slots"]["enabled"], True)
 
         stale_claims = {**claims, "query_digest": canonical_digest({**query, "limit": 10})}
         status, payload = _call_route(

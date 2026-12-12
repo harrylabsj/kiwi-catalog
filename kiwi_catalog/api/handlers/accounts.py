@@ -890,11 +890,15 @@ def enrollment_detail(db_path: str | Path, enrollment_id: str, payload: dict[str
         enforce_rate_limit(backend, key=f"enrollment-view:{account.get('account_id')}", limit=30,
                            window_seconds=900, description="enrollment preview lookup")
         result = service.public_enrollment(conn, enrollment_id)
-        row = conn.execute("select merchant_id from enrollments where enrollment_id=?", (enrollment_id,)).fetchone()
+        row = conn.execute("select * from enrollments where enrollment_id=?", (enrollment_id,)).fetchone()
         if row and row["merchant_id"] and row["merchant_id"] != account["merchant_id"]:
             from kiwi_catalog.core.errors import NotFoundError
             raise NotFoundError("enrollment not found")
         result["merchant_name"] = account.get("merchant_name", "")
+        if row is not None:
+            challenge = service.owner_challenge(conn, row, account, _session_token(payload))
+            if challenge:
+                result["owner_challenge"] = challenge
         return result
     finally:
         ctx.__exit__(None, None, None)
@@ -954,7 +958,8 @@ def authorize_enrollment(
     # 配对码只允许走 JSON 请求体：带在查询串里会被代理访问日志、浏览器历史
     # 捕获，且与「不进入 URL」的产品约束冲突。这里显式拒绝而不是静默忽略。
     for name in (query or {}):
-        if str(name).lower() in {"user_code", "pairing_code", "pairingcode", "pairing-code"}:
+        if str(name).lower() in {"user_code", "pairing_code", "pairingcode", "pairing-code",
+                                "handoff", "challenge", "proof", "owner_challenge"}:
             raise ValidationError("pairing code must be sent in the JSON request body")
     ctx, conn, account = _require_session(db_path, payload)
     try:
@@ -987,5 +992,8 @@ def authorize_enrollment(
             raise ConflictError("enrollment is not available for authorization")
         _refuse_binding_takeover(conn, account, row)
         agent = ensure_my_catalog_agent(conn, account, base_url=allowed)
+        if "handoff" in payload and not isinstance(payload["handoff"], dict):
+            raise ValidationError("invalid owner handoff")
         return service.authorize(conn, row, account, str(payload.get("user_code") or ""),
-                                 str(agent["catalog_agent_id"]))
+                                 str(agent["catalog_agent_id"]), handoff=payload.get("handoff"),
+                                 session_token=_session_token(payload))

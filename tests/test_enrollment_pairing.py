@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import unittest
@@ -78,6 +79,54 @@ class EnrollmentPairingCodeTest(EnrollmentFixture):
             "verification_ticket": ticket.json()["verification_ticket"],
         })
         self.assertEqual(registered.status_code, 200, registered.text)
+
+    def _owner_proof(self, eid: str, device_hash: str) -> dict:
+        from tests.test_enrollment_security import RUNTIME_ORIGIN
+        preview = self.client.get(f"/v1/accounts/enrollments/{eid}").json()
+        challenge = preview["owner_challenge"]
+        self.assertNotIn(device_hash, json.dumps(preview))
+        self.assertNotIn(self._user_code(eid), json.dumps(preview))
+        msg = "\n".join(["kiwi.owner-proof.v1", eid, RUNTIME_ORIGIN, challenge])
+        proof = hmac.new(bytes.fromhex(device_hash), msg.encode(), hashlib.sha256).hexdigest()
+        return {"handoff": {"challenge": challenge, "proof": proof}}
+
+    def test_owner_handoff_needs_exact_trust_and_explicit_confirmation(self) -> None:
+        from tests.test_enrollment_security import RUNTIME_ORIGIN
+        eid = "enr_explicit_confirmation"
+        _, dh = self._insert_enrollment(status="ready_for_authorization", enrollment_id=eid)
+        preview = self.client.get(f"/v1/accounts/enrollments/{eid}").json()
+        self.assertNotIn("owner_challenge", preview)
+        pins = {self.merchant_id: {RUNTIME_ORIGIN: self.thumbprint}}
+        with mock.patch.dict(os.environ, {"KIWI_CATALOG_OWNER_PINS": json.dumps(pins)}):
+            body = self._owner_proof(eid, dh)
+            self.assertEqual(self._status_of(eid), "ready_for_authorization")
+            self.assertNotEqual(self._authorize(eid, {**body, "user_code": self._user_code(eid)}).status_code, 200)
+            bad = {"handoff": {**body["handoff"], "proof": "0" * 64}}
+            self.assertNotEqual(self._authorize(eid, bad).status_code, 200)
+            self.assertNotEqual(self._authorize(eid, body, origin="https://other.example").status_code, 200)
+            self.assertEqual(self._status_of(eid), "ready_for_authorization")
+            result = self._authorize(eid, body)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(self._status_of(eid), "authorized")
+            self.assertNotIn("proof", result.text)
+            self.assertNotEqual(self._authorize(eid, body).status_code, 200)
+            self.assertEqual(self._audit_count(eid), 1)
+
+    def test_owner_handoff_fails_closed_after_card_or_trust_changes(self) -> None:
+        from tests.test_enrollment_security import RUNTIME_ORIGIN
+        eid = "enr_change_before_confirmation"
+        _, dh = self._insert_enrollment(status="ready_for_authorization", enrollment_id=eid)
+        pins = {self.merchant_id: {RUNTIME_ORIGIN: self.thumbprint}}
+        with mock.patch.dict(os.environ, {"KIWI_CATALOG_OWNER_PINS": json.dumps(pins)}):
+            body = self._owner_proof(eid, dh)
+            with db_session(self.db_path) as conn:
+                conn.execute("update enrollments set public_preview_json=? where enrollment_id=?",
+                             (json.dumps({"name": "different"}), eid))
+            self.assertNotEqual(self._authorize(eid, body).status_code, 200)
+            body = self._owner_proof(eid, dh)
+        self.assertNotEqual(self._authorize(eid, body).status_code, 200)
+        self.assertEqual(self._status_of(eid), "ready_for_authorization")
+        self.assertEqual(self._authorize(eid, {"user_code": self._user_code(eid)}).status_code, 200)
 
     def test_backend_validates_code_and_keeps_authorization_idempotent(self) -> None:
         enrollment_id = "enr_pairing_backend"

@@ -141,7 +141,7 @@ def _verify_runtime_listing_signature(
 
 def _require_current_listing_entitlement(
     conn: sqlite3.Connection, agent_id: str, merchant_id: str, binding_id: str
-) -> None:
+) -> dict[str, Any]:
     """Derive listings:publish from the current enrollment and current admin grant."""
     enrollment = conn.execute(
         "select enrollment_id from enrollments where catalog_agent_id=? and merchant_id=? "
@@ -152,7 +152,7 @@ def _require_current_listing_entitlement(
         raise PermissionDenied(_LISTINGS_ENTITLEMENT_REQUIRED)
 
     from kiwi_catalog.services.listing_entitlements import capacity
-    capacity(conn, merchant_id)  # Existing entitlement; token state is irrelevant.
+    return capacity(conn, merchant_id)  # Existing entitlement; token state is irrelevant.
 
 
 def _require_runtime_listing_grant(
@@ -398,6 +398,7 @@ def v1_list_agent_listings(
         auth_payload["owner_token"] = q_owner_token
     with db_session(db_path) as conn:
         merchant_id = owner_agent_merchant_id(conn, owner_agent_id)
+        slots = None
         if binding_signature:
             from kiwi_catalog.a2a.enrollment_canonical import canonical_digest
 
@@ -417,7 +418,11 @@ def v1_list_agent_listings(
                     "query_digest": canonical_digest(signed_query),
                 },
             )
-            _require_current_listing_entitlement(conn, owner_agent_id, merchant_id, binding_id)
+            current = _require_current_listing_entitlement(conn, owner_agent_id, merchant_id, binding_id)
+            slots = {
+                "used": current["active_used"], "total": current["active_limit"],
+                "enabled": current["status"] == "active",
+            }
         elif merchant_id:
             # Admin reads; accountless legacy token reads require an explicit migration switch.
             actor = _require_owner_token_for_merchant(auth_payload, merchant_id, conn=conn)
@@ -444,6 +449,7 @@ def v1_list_agent_listings(
         return {
             "ok": True,
             "agent_id": owner_agent_id,
+            **({"slots": slots} if slots is not None else {}),
             "results": [
                 {
                     **listing_record(row),
