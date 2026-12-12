@@ -31,7 +31,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-CURRENT_SCHEMA_VERSION = 63
+CURRENT_SCHEMA_VERSION = 64
 
 
 @dataclass(frozen=True)
@@ -2204,6 +2204,13 @@ def migration_063_buyer_entry(conn: sqlite3.Connection) -> None:
             conn.execute(f"alter table {table} add column buyer_entry text not null default ''")
 
 
+def migration_064_merchant_launch(conn: sqlite3.Connection) -> None:
+    from kiwi_catalog.db.models import LAUNCH_SCHEMA
+
+    for ddl in LAUNCH_SCHEMA:
+        conn.execute(ddl)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "agent_catalog", migration_001_agent_catalog),
     Migration(2, "agent_catalog_register_limits", migration_002_agent_catalog_register_limits),
@@ -2268,6 +2275,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(61, "follow_ack_tokens", migration_061_follow_ack_tokens),
     Migration(62, "binding_heartbeat", migration_062_binding_heartbeat),
     Migration(63, "buyer_entry", migration_063_buyer_entry),
+    Migration(64, "merchant_launch", migration_064_merchant_launch),
 )
 
 
