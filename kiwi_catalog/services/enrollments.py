@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 from datetime import UTC, datetime, timedelta
@@ -181,8 +182,78 @@ def public_enrollment(conn: sqlite3.Connection, enrollment_id: str) -> dict[str,
             "pairing_required": pairing_required()}
 
 
+# A device claiming an origin is not evidence that it belongs to this merchant.
+# Accept prior authenticated bindings, or an exact provisioner-supplied pin for
+# a first installation. Never trust a public hostname suffix, query or referrer.
+_OWNER_CHALLENGE = re.compile(r"v1\.(\d{10})\.([a-f0-9]{32})\.([a-f0-9]{64})\.([a-f0-9]{64})", re.ASCII)
+
+
+def _trusted_owner(conn: sqlite3.Connection, row: sqlite3.Row, account: dict[str, Any]) -> bool:
+    merchant = str(account.get("merchant_id") or "")
+    origin, thumb = str(row["runtime_origin"]), str(row["key_thumbprint"])
+    if not merchant or not thumb or not origin.startswith("https://"):
+        return False
+    active = conn.execute(
+        "select 1 from runtime_bindings where merchant_id=? and runtime_origin=? and key_thumbprint=? "
+        "and status='active' and (expires_at='' or expires_at>?)", (merchant, origin, thumb, now_iso())
+    ).fetchone()
+    if active is not None:
+        return True
+    try:
+        pins = json.loads(os.environ.get("KIWI_CATALOG_OWNER_PINS", "{}"))
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(pins, dict) or not isinstance(pins.get(merchant), dict):
+        return False
+    return pins[merchant].get(origin) == thumb
+
+
+def _owner_token(row: sqlite3.Row, account: dict[str, Any], session: str, expiry: int, nonce: str) -> str:
+    from kiwi_catalog.a2a.enrollment_canonical import canonical_digest
+    from kiwi_catalog.services.accounts import _owner_secret
+    digest = canonical_digest(json.loads(row["public_preview_json"])).removeprefix("sha256:")
+    stamp = f"v1.{expiry}.{nonce}.{digest}"
+    payload = json.dumps([
+        "kiwi.owner-challenge.v1", stamp, _hash(session), account["account_id"], account["merchant_id"],
+        row["enrollment_id"], row["runtime_origin"], row["key_thumbprint"], row["generation"], row["service_epoch"],
+    ], separators=(",", ":")).encode()
+    return stamp + "." + hmac.new(_owner_secret().encode(), payload, hashlib.sha256).hexdigest()
+
+
+def owner_challenge(conn: sqlite3.Connection, row: sqlite3.Row, account: dict[str, Any], session: str) -> str | None:
+    if not session or row["status"] != "ready_for_authorization" or row["expires_at"] <= now_iso():
+        return None
+    if not _trusted_owner(conn, row, account):
+        return None
+    return _owner_token(row, account, session, int(datetime.now(UTC).timestamp()) + 120, secrets.token_hex(16))
+
+
+def _check_owner_proof(conn: sqlite3.Connection, row: sqlite3.Row, account: dict[str, Any],
+                       session: str, handoff: Any) -> None:
+    rejected = ConflictError("owner verification expired or unavailable")
+    if not isinstance(handoff, dict) or set(handoff) != {"challenge", "proof"} or not session:
+        raise rejected
+    challenge, proof = handoff["challenge"], handoff["proof"]
+    match = _OWNER_CHALLENGE.fullmatch(challenge) if isinstance(challenge, str) else None
+    if not match or not isinstance(proof, str) or not re.fullmatch("[0-9a-f]{64}", proof):
+        raise rejected
+    now, expires = int(datetime.now(UTC).timestamp()), int(match[1])
+    # The guarded enrollment update below consumes all outstanding challenges
+    # for this enrollment, including those issued from another browser tab.
+    if (not now < expires <= now + 120 or row["status"] != "ready_for_authorization"
+            or not _trusted_owner(conn, row, account)):
+        raise rejected
+    expected = _owner_token(row, account, session, expires, match[2])
+    if not hmac.compare_digest(expected, challenge):
+        raise rejected
+    message = "\n".join(["kiwi.owner-proof.v1", row["enrollment_id"], row["runtime_origin"], challenge])
+    mac = hmac.new(bytes.fromhex(row["device_code_hash"]), message.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(mac, proof):
+        raise rejected
+
+
 def authorize(conn: sqlite3.Connection, row: sqlite3.Row, account: dict[str, Any], user_code: str,
-              agent_id: str) -> dict[str, Any]:
+              agent_id: str, *, handoff: Any = None, session_token: str = "") -> dict[str, Any]:
     # review 3-61：grant 形参已删——service 内部始终以 _stable_grant 重算，
     # 传入的随机 grant 从未落库（死参数）；配对码校验收敛到本函数唯一一处。
     #
@@ -195,7 +266,11 @@ def authorize(conn: sqlite3.Connection, row: sqlite3.Row, account: dict[str, Any
     if len(presented) > 64:
         raise ValidationError("user_code is malformed")
     expected = str(row["user_code"] or "").upper()
-    if presented == "" and pairing_required():
+    if handoff is not None:
+        if presented:
+            raise ConflictError("choose one confirmation method")
+        _check_owner_proof(conn, row, account, session_token, handoff)
+    elif presented == "" and pairing_required():
         raise ConflictError("pairing code is required")
     if presented != "" and not hmac.compare_digest(presented, expected):
         raise ConflictError("user_code mismatch")
