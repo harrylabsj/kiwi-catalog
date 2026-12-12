@@ -31,7 +31,26 @@ The bootstrap runs SCHEMA before migrations, so an index that needs a new
 column or cleanup of historical duplicates is created only by the migration.
 """
 
+# Additive tables. Existing installs use the same DDL inside the migration savepoint.
+LAUNCH_SCHEMA = [
+    """create table if not exists merchant_launches (
+        merchant_id text primary key, started_at text not null,
+        cohort text not null, plan text not null, capability text not null
+    )""",
+    """create table if not exists merchant_launch_signals (
+        merchant_id text not null, binding_id text not null, event text not null,
+        first_at text not null, primary key(merchant_id, binding_id, event)
+    )""",
+    """create table if not exists merchant_launch_products (
+        merchant_id text not null, agent_id text not null, binding_id text not null,
+        listing_id text not null, digest text not null, published_at text not null,
+        found_at text, received_at text, duplicate_at text,
+        primary key(merchant_id, listing_id, digest)
+    )""",
+]
+
 SCHEMA = [
+    *LAUNCH_SCHEMA,
     """
 create table if not exists catalog_agents (
         catalog_agent_id text primary key,

@@ -409,6 +409,18 @@ RouteEntry(
     ),
 RouteEntry(
         {"POST"},
+        "/v1/agents/{catalog_agent_id}/launch-signals",
+        lambda db_path, payload, query, catalog_agent_id: listings_handlers.launch_signal(
+            db_path, catalog_agent_id, payload
+        ),
+    ),
+RouteEntry(
+        {"POST"},
+        "/v1/accounts/me/launch",
+        lambda db_path, payload, query, **kw: service_status_handlers.begin_launch(db_path, payload),
+    ),
+RouteEntry(
+        {"POST"},
         "/v1/listings/publish",
         lambda db_path, payload, query, **kw: _v1_publish_listing(db_path, payload),
     ),

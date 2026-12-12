@@ -20,6 +20,7 @@ from kiwi_catalog.core.errors import AuthError, NotFoundError, PermissionDenied
 from kiwi_catalog.db.session import db_session, now_iso
 from kiwi_catalog.services import connector_identity as identity_service
 from kiwi_catalog.services.listing_entitlements import capacity
+from kiwi_catalog.services import merchant_launch
 
 
 def _merchant_identity(conn: Any, payload: dict[str, Any]) -> dict[str, Any]:
@@ -78,7 +79,7 @@ def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, An
             raise NotFoundError("merchant account not found")
 
         binding = conn.execute(
-            "select catalog_agent_id,runtime_origin,status from runtime_bindings "
+            "select binding_id,catalog_agent_id,runtime_origin,status from runtime_bindings "
             "where merchant_id=? and status<>'revoked' order by binding_version desc limit 1",
             (merchant_id,),
         ).fetchone()
@@ -153,4 +154,21 @@ def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, An
             },
             "presence": {"state": presence, "last_seen_at": last_seen_at},
             "listings": listings,
+            "first_product": merchant_launch.progress(conn, merchant_id, str(binding["binding_id"]) if binding else ""),
         }
+
+
+def begin_launch(db_path: str | Path, payload: dict[str, Any]) -> dict[str, Any]:
+    """Record one explicit intent. No registration, deployments or public writes here."""
+    from kiwi_catalog.core.errors import ValidationError
+
+    with db_session(db_path) as conn:
+        conn.execute("begin immediate")
+        identity = _merchant_identity(conn, payload)
+        if "catalog:write" not in str(identity.get("scope") or "").split():
+            raise PermissionDenied("catalog:write required")
+        if any(not k.startswith("_") and k != "capability" for k in payload):
+            raise ValidationError("unexpected activation fields")
+        merchant = str(identity["merchant_id"])
+        first = merchant_launch.begin(conn, merchant, str(payload.get("capability", "unknown")))
+        return {"ok": True, "first": first, "started_at": merchant_launch.progress(conn, merchant)["started_at"]}

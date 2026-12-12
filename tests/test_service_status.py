@@ -82,6 +82,29 @@ class ServiceStatusApiTest(unittest.TestCase):
             conn.commit()
         return issued["access_token"]
 
+    def test_launch_is_explicit_account_scoped_and_idempotent(self):
+        from tests.test_connector_identity import _call_http
+
+        endpoint = "/v1/accounts/me/launch"
+        auth = "Bearer " + self.tokens["mkt_a"]
+        self.assertEqual(_call_http(self.app, "POST", endpoint, b"{}", authorization=auth)[0], 403)
+        self.assertIsNone(_call(self.app, auth)[1]["first_product"]["started_at"])
+        with db_session(self.db_path) as conn:
+            account = conn.execute("select account_id from merchant_accounts where merchant_id='mkt_a'").fetchone()
+            token = connector_identity.issue_merchant_token(
+                conn, account_id=account[0], merchant_id="mkt_a", scope="catalog:read catalog:write",
+                now=datetime.now(UTC).replace(microsecond=0).isoformat(),
+            )
+        write = "Bearer " + token["access_token"]
+        for expected in [True, False]:
+            result = _call_http(self.app, "POST", endpoint, b'{"capability":"unavailable"}', authorization=write)
+            self.assertEqual(result[0], 200, result)
+            self.assertEqual(result[1]["first"], expected)
+        self.assertIsNotNone(_call(self.app, auth)[1]["first_product"]["started_at"])
+        self.assertIsNone(_call(self.app, "Bearer " + self.tokens["mkt_b"])[1]["first_product"]["started_at"])
+        self.assertGreaterEqual(_call_http(self.app, "POST", endpoint, b'{"merchant_id":"mkt_b"}',
+                                          authorization=write)[0], 400)
+
     def test_authentication_and_unverified_email(self):
         self.assertEqual(_call(self.app)[0], 403)
         with db_session(self.db_path) as conn:

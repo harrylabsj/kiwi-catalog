@@ -191,6 +191,52 @@ class ListingsBindingAuthTest(unittest.TestCase):
         proof = signature or self._signature(actual, idempotency_key)
         return _call(self.app, actual, proof, idempotency_key)
 
+    def test_launch_signals_are_bound_to_one_active_revision(self) -> None:
+        from kiwi_catalog.services import merchant_launch
+
+        with db_session(self.db_path) as conn:
+            self.assertTrue(merchant_launch.begin(conn, self.merchant_id, "available"))
+            self.assertFalse(merchant_launch.begin(conn, self.merchant_id, "unknown"))
+        status, payload = self._publish()
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self._publish()[0], 200)
+        item = payload["listing"]
+        path = f"/v1/agents/{self.agent_id}/launch-signals"
+
+        def send(event, *, tamper=False, digest=item["listing_digest"]):
+            body = {"event": event, "listing_id": item["listing_id"] if digest else "", "digest": digest}
+            proof = self._compact_jws({
+                "method": "POST", "path": path, "audience": "kiwi-catalog",
+                "agent_id": self.agent_id, "merchant_id": self.merchant_id,
+                "binding_id": self.binding_id, "key_id": self.key_id, "body_digest": canonical_digest(body),
+                "issued_at": datetime.now(UTC).replace(microsecond=0).isoformat(),
+                "exp": (datetime.now(UTC) + timedelta(seconds=90)).isoformat(), "nonce": uuid.uuid4().hex,
+            })
+            if tamper:
+                body["event"] = "received"
+            return _call_route(self.app, "POST", path, body, proof)[0]
+
+        self.assertGreaterEqual(send("found", tamper=True), 400)
+        self.assertGreaterEqual(send("received", digest="stale"), 400)
+        self.assertEqual(send("found"), 200)
+        with db_session(self.db_path) as conn:
+            r = merchant_launch.report(conn)[0]
+            self.assertEqual((r["eligible"], r["found"], r["received"], r["duplicates"]), (0, 1, 0, 0))
+            self.assertEqual(r["cohort"], "existing")
+        self.assertEqual(send("received"), 200)
+        with db_session(self.db_path) as conn:
+            state = merchant_launch.progress(conn, self.merchant_id, self.binding_id)
+            self.assertTrue(state["received_at"])
+            self.assertIsNone(state["customer_at"])
+            self.assertIsNone(merchant_launch.progress(conn, self.merchant_id, "other")["found_at"])
+        self.assertEqual(send("customer_inquiry", digest=""), 200)
+        with db_session(self.db_path) as conn:
+            conn.execute("update merchant_launches set started_at=datetime('now','-1 day','-1 hour')")
+            r = merchant_launch.report(conn)[0]
+            self.assertEqual((r["eligible"], r["within_24h"], r["customer_inquiries"]), (1, 0, 1))
+            conn.execute("update merchant_launch_products set published_at=datetime('now','-2 hours')")
+            self.assertEqual(merchant_launch.report(conn)[0]["within_24h"], 1)
+
     def test_registered_account_with_free_plan_grants_signed_publish(self) -> None:
         status, payload = self._publish()
         self.assertEqual(status, 200, payload)

@@ -23,6 +23,8 @@ complete → clear，参照 agent_catalog.py register_catalog_agent）；owner t
 from __future__ import annotations
 
 import sqlite3
+
+from kiwi_catalog.services import merchant_launch
 import base64
 import json
 from pathlib import Path
@@ -525,6 +527,7 @@ def v1_publish_listing(db_path: str | Path, payload: dict[str, Any]) -> dict[str
             api_idempotency.complete_catalog_write_idempotency(
                 conn, PUBLISH_ENDPOINT, actor_key, idempotency_key, request_hash, response
             )
+            merchant_launch.published(conn, row, _binding_id if binding_signature else "")
             usage_metrics.record_usage(conn, usage_metrics.METRIC_LISTING_PUBLISH)
         except Exception:
             api_idempotency.clear_catalog_write_idempotency_claim(
@@ -692,3 +695,25 @@ def v1_reinstate_listing(db_path: str | Path, listing_id: str, payload: dict[str
             )
             raise
     return response
+
+
+def launch_signal(db_path: str | Path, agent: str, payload: dict[str, Any]) -> dict[str, Any]:
+    from kiwi_catalog.a2a.enrollment_canonical import canonical_digest
+
+    body = {k: v for k, v in payload.items() if not k.startswith("_")}
+    if set(body) != {"event", "listing_id", "digest"} or not all(
+        isinstance(v, str) and len(v) <= 200 for v in body.values()
+    ):
+        raise ValidationError("invalid launch signal")
+    with db_session(db_path) as conn:
+        conn.execute("begin immediate")
+        merchant = owner_agent_merchant_id(conn, agent)
+        if not merchant:
+            raise PermissionDenied("merchant required")
+        _, actor, binding = _verify_runtime_listing_signature(
+            conn, signature=str(payload.get("_binding_jws") or ""), agent_id=agent, merchant_id=merchant,
+            signed_fields={"path": f"/v1/agents/{agent}/launch-signals", "body_digest": canonical_digest(body)},
+        )
+        api_idempotency.enforce_agent_catalog_rate_limit(conn, "launch:" + actor, _write_rate_limit_per_minute())
+        merchant_launch.signal(conn, merchant, agent, binding, body["event"], body["listing_id"], body["digest"])
+        return {"ok": True}

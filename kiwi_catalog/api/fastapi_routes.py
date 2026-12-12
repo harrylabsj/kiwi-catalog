@@ -1103,6 +1103,16 @@ def register_fastapi_routes(app: Any, db_path: str | Path) -> None:
     def v1_account_me(request: _FastAPIRequest) -> dict[str, Any]:
         return accounts_handlers.me(db_path, _account_payload(request, {}), {})
 
+    @app.post("/v1/accounts/me/launch")
+    def account_launch(request: _FastAPIRequest, payload: dict[str, Any]) -> dict[str, Any]:
+        return service_status_handlers.begin_launch(db_path, _account_payload(request, payload))
+
+    @app.post("/v1/agents/{catalog_agent_id}/launch-signals")
+    def agent_launch(catalog_agent_id: str, request: _FastAPIRequest, payload: dict[str, Any]) -> dict[str, Any]:
+        from kiwi_catalog.api.handlers.listings import launch_signal
+
+        return launch_signal(db_path, catalog_agent_id, _account_payload(request, payload))
+
     @app.get("/v1/accounts/me/service-status")
     def v1_account_service_status(request: _FastAPIRequest) -> dict[str, Any]:
         return service_status_handlers.service_status(db_path, _account_payload(request, {}))
