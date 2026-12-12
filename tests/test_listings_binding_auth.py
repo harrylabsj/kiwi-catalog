@@ -40,6 +40,7 @@ from kiwi_catalog.core.tokens import token_digest
 from kiwi_catalog.db.session import db_session, now_iso
 from kiwi_catalog.listings.contracts import validate_publish_payload
 from kiwi_catalog.listings.domain import PERMANENT_FRESH_UNTIL
+from kiwi_catalog.services import merchant_launch
 
 
 def _b64url(value: bytes) -> str:
@@ -163,7 +164,8 @@ class ListingsBindingAuthTest(unittest.TestCase):
     def _signature(self, body: dict, idempotency_key: str, *, key=None, kid: str | None = None,
                    binding_id: str | None = None, merchant_id: str | None = None,
                    exp: str | None = None, nonce: str | None = None,
-                   digest_body: dict | None = None, legacy_fresh_until: str | None = None) -> str:
+                   digest_body: dict | None = None, legacy_fresh_until: str | None = None,
+                   extra_claims: dict | None = None) -> str:
         canonical = validate_publish_payload(digest_body if digest_body is not None else body)
         if legacy_fresh_until is not None:
             canonical["fresh_until"] = legacy_fresh_until
@@ -175,6 +177,7 @@ class ListingsBindingAuthTest(unittest.TestCase):
             "issued_at": datetime.now(UTC).replace(microsecond=0).isoformat(),
             "exp": exp or (datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=90)).isoformat(),
             "nonce": nonce or f"nonce-{uuid.uuid4().hex}",
+            **(extra_claims or {}),
         }
         return self._compact_jws(claims, key=key or self.private_key, kid=kid or self.key_id)
 
@@ -191,9 +194,98 @@ class ListingsBindingAuthTest(unittest.TestCase):
         proof = signature or self._signature(actual, idempotency_key)
         return _call(self.app, actual, proof, idempotency_key)
 
-    def test_launch_signals_are_bound_to_one_active_revision(self) -> None:
-        from kiwi_catalog.services import merchant_launch
+    def _publish_intent(self, intent, idem, body=None):
+        body = body or self._body()
+        proof = self._signature(body, idem, extra_claims={"publication_intent": intent})
+        return self._publish(body, proof, idem)
 
+    def test_publication_intent_is_signed_and_part_of_request_identity_only(self) -> None:
+        body = self._body(fresh_until="2026-10-01T00:00:00+00:00")
+        for intent in (None, "", "update", True, ["update_active"]):
+            self.assertEqual(self._publish_intent(intent, "invalid", body)[0], 400)
+        unsigned = {**body, "publication_intent": "repair_quarantine"}
+        self.assertEqual(self._publish(unsigned, self._signature(body, "body"), "body")[0], 400)
+        status, first = self._publish_intent("update_active", "create", body)
+        self.assertEqual(status, 200, first)
+        self.assertTrue(first["created"])
+        self.assertEqual(self._publish_intent("repair_quarantine", "create", body)[0], 409)
+        self.assertEqual(self._publish(body, idempotency_key="create")[0], 409)
+        status, legacy = self._publish(body, idempotency_key="legacy")
+        self.assertEqual(status, 200, legacy)
+        self.assertEqual(first["listing"]["listing_digest"], legacy["listing"]["listing_digest"])
+        self.assertEqual(self._publish_intent("update_active", "legacy", body)[0], 409)
+        self.assertEqual(self._publish_intent("update_active", "edit", self._body(title="Changed"))[0], 200)
+
+    def test_publication_intents_cannot_restore_non_target_states(self) -> None:
+        changed = self._body(title="Repaired")
+        self.assertEqual(self._publish_intent("repair_quarantine", "repair", changed)[0], 403)
+        status, first = self._publish()
+        self.assertEqual(status, 200, first)
+        self.assertEqual(self._publish_intent("repair_quarantine", "repair", changed)[0], 403)
+        for state, hold in (("WITHDRAWN", 0), ("WITHDRAWN", 2), ("SUSPENDED", 0), ("SUSPENDED", 1),
+                            ("ACTIVE", 2), ("SUSPENDED", 2)):
+            with self.subTest(state=state, hold=hold):
+                with db_session(self.db_path) as conn:
+                    conn.execute("update commerce_listings set publication_state=?,governance_hold=?", (state, hold))
+                self.assertEqual(self._publish_intent("update_active", "edit", changed)[0], 403)
+                if (state, hold) == ("SUSPENDED", 2):
+                    self.assertEqual(self._publish_intent("repair_quarantine", "unchanged")[0], 403)
+                else:
+                    self.assertEqual(self._publish_intent("repair_quarantine", "repair", changed)[0], 403)
+                with db_session(self.db_path) as conn:
+                    row = conn.execute("select publication_state,governance_hold,listing_digest from commerce_listings").fetchone()
+                    self.assertEqual(tuple(row), (state, hold, first["listing"]["listing_digest"]))
+        status, repaired = self._publish_intent("repair_quarantine", "repair", changed)
+        self.assertEqual(status, 200, repaired)
+        self.assertEqual(repaired["listing"]["publication_state"], "ACTIVE")
+        self.assertTrue(self._publish_intent("repair_quarantine", "repair", changed)[1]["idempotent"])
+        with db_session(self.db_path) as conn:
+            self.assertEqual(conn.execute("select governance_hold from commerce_listings").fetchone()[0], 0)
+
+    def test_failed_repair_rolls_back_listing_and_idempotency_before_retry(self) -> None:
+        from kiwi_catalog.api.handlers.listings import v1_publish_listing
+
+        item = self._publish()[1]["listing"]
+        with db_session(self.db_path) as conn:
+            conn.execute("update commerce_listings set publication_state='SUSPENDED', governance_hold=2")
+        body = self._body(title="Corrected")
+        proof = self._signature(body, "repair", extra_claims={"publication_intent": "repair_quarantine"})
+        with mock.patch.object(merchant_launch, "published", side_effect=RuntimeError("write failed")):
+            with self.assertRaisesRegex(RuntimeError, "write failed"):
+                v1_publish_listing(self.db_path, {**body, "_binding_jws": proof, "_idempotency_key": "repair"})
+        with db_session(self.db_path) as conn:
+            row = conn.execute("select publication_state,governance_hold,listing_digest from commerce_listings").fetchone()
+            self.assertEqual(tuple(row), ("SUSPENDED", 2, item["listing_digest"]))
+        status, repaired = self._publish_intent("repair_quarantine", "repair", body)
+        self.assertEqual(status, 200, repaired)
+        self.assertFalse(repaired["idempotent"])
+
+    def test_update_active_rechecks_withdrawal_after_insert_conflict(self) -> None:
+        from kiwi_catalog.listings import sqlite_repository as repo
+
+        self.assertEqual(self._publish()[0], 200)
+        with db_session(self.db_path) as conn:
+            conn.execute("update commerce_listings set publication_state='WITHDRAWN'")
+            row = repo.get_listing_by_upsert_key(conn, "product", self.agent_id, self._body()["source_product_ref"])
+        with mock.patch.object(repo, "get_listing_by_upsert_key", side_effect=[None, row]):
+            self.assertEqual(self._publish_intent("update_active", "race")[0], 403)
+        self.assertEqual(self._publish(idempotency_key="legacy")[1]["listing"]["publication_state"], "ACTIVE")
+
+    def _signal(self, event, listing="", digest="", *, tamper=False):
+        path = f"/v1/agents/{self.agent_id}/launch-signals"
+        body = {"event": event, "listing_id": listing, "digest": digest}
+        proof = self._compact_jws({
+            "method": "POST", "path": path, "audience": "kiwi-catalog",
+            "agent_id": self.agent_id, "merchant_id": self.merchant_id,
+            "binding_id": self.binding_id, "key_id": self.key_id, "body_digest": canonical_digest(body),
+            "issued_at": datetime.now(UTC).replace(microsecond=0).isoformat(),
+            "exp": (datetime.now(UTC) + timedelta(seconds=90)).isoformat(), "nonce": uuid.uuid4().hex,
+        })
+        if tamper:
+            body["event"] = "received"
+        return _call_route(self.app, "POST", path, body, proof)
+
+    def test_launch_signals_are_bound_to_one_active_revision(self) -> None:
         with db_session(self.db_path) as conn:
             self.assertTrue(merchant_launch.begin(conn, self.merchant_id, "available"))
             self.assertFalse(merchant_launch.begin(conn, self.merchant_id, "unknown"))
@@ -201,20 +293,8 @@ class ListingsBindingAuthTest(unittest.TestCase):
         self.assertEqual(status, 200, payload)
         self.assertEqual(self._publish()[0], 200)
         item = payload["listing"]
-        path = f"/v1/agents/{self.agent_id}/launch-signals"
-
         def send(event, *, tamper=False, digest=item["listing_digest"]):
-            body = {"event": event, "listing_id": item["listing_id"] if digest else "", "digest": digest}
-            proof = self._compact_jws({
-                "method": "POST", "path": path, "audience": "kiwi-catalog",
-                "agent_id": self.agent_id, "merchant_id": self.merchant_id,
-                "binding_id": self.binding_id, "key_id": self.key_id, "body_digest": canonical_digest(body),
-                "issued_at": datetime.now(UTC).replace(microsecond=0).isoformat(),
-                "exp": (datetime.now(UTC) + timedelta(seconds=90)).isoformat(), "nonce": uuid.uuid4().hex,
-            })
-            if tamper:
-                body["event"] = "received"
-            return _call_route(self.app, "POST", path, body, proof)[0]
+            return self._signal(event, item["listing_id"] if digest else "", digest, tamper=tamper)[0]
 
         self.assertGreaterEqual(send("found", tamper=True), 400)
         self.assertGreaterEqual(send("received", digest="stale"), 400)
@@ -236,6 +316,75 @@ class ListingsBindingAuthTest(unittest.TestCase):
             self.assertEqual((r["eligible"], r["within_24h"], r["customer_inquiries"]), (1, 0, 1))
             conn.execute("update merchant_launch_products set published_at=datetime('now','-2 hours')")
             self.assertEqual(merchant_launch.report(conn)[0]["within_24h"], 1)
+
+    def test_same_revision_rebound_publisher_has_separate_receipts(self) -> None:
+        with db_session(self.db_path) as conn:
+            merchant_launch.begin(conn, self.merchant_id, "available")
+        item = self._publish()[1]["listing"]
+        revision = item["listing_id"], item["listing_digest"]
+        self.assertEqual(self._signal("found", *revision)[0], 200)
+        old_binding = self.binding_id
+        self.binding_id = "binding_listing_2"
+        with db_session(self.db_path) as conn:
+            original = dict(conn.execute("select * from merchant_launch_products").fetchone())
+            conn.execute("update runtime_bindings set binding_id=?", (self.binding_id,))
+            conn.execute("update enrollments set binding_id=?", (self.binding_id,))
+        self.assertEqual(self._signal("received", *revision)[0], 403)
+        self.assertEqual(self._publish()[0], 200)
+        with db_session(self.db_path) as conn:
+            state = merchant_launch.progress(conn, self.merchant_id, self.binding_id)
+            self.assertTrue(state["published_at"])
+            self.assertIsNone(state["found_at"])
+        self.assertEqual(self._signal("received", *revision)[0], 200)
+        self.assertEqual(self._publish(idempotency_key="repeat")[0], 200)
+        with db_session(self.db_path) as conn:
+            state = merchant_launch.progress(conn, self.merchant_id, self.binding_id)
+            self.assertTrue(state["found_at"] and state["received_at"])
+            self.assertIsNone(merchant_launch.progress(conn, self.merchant_id, old_binding)["received_at"])
+            history = dict(conn.execute("select * from merchant_launch_products").fetchone())
+            self.assertTrue(history["duplicate_at"])
+            self.assertEqual(history, {**original, "duplicate_at": history["duplicate_at"]})
+            r = merchant_launch.report(conn)[0]
+            self.assertEqual((r["published"], r["found"], r["received"], r["duplicates"]), (1, 1, 0, 1))
+        self.assertEqual(self._publish(self._body(title="Changed"), idempotency_key="edit")[0], 200)
+        self.assertEqual(self._signal("received", *revision)[0], 403)
+        with db_session(self.db_path) as conn:
+            self.assertIsNone(merchant_launch.progress(conn, self.merchant_id, self.binding_id)["received_at"])
+
+    def test_post_launch_duplicate_preserves_pre_launch_history(self) -> None:
+        self.assertEqual(self._publish()[0], 200)
+        with db_session(self.db_path) as conn:
+            conn.execute("update merchant_launch_products set published_at='2025-01-01', duplicate_at='2025-01-02'")
+            merchant_launch.begin(conn, self.merchant_id, "available")
+            self.assertEqual(merchant_launch.report(conn)[0]["duplicates"], 0)
+        self.assertEqual(self._publish(idempotency_key="after-launch")[0], 200)
+        with db_session(self.db_path) as conn:
+            r = merchant_launch.report(conn)[0]
+            self.assertEqual((r["published"], r["duplicates"]), (0, 1))
+            history = conn.execute("select published_at,duplicate_at from merchant_launch_products").fetchone()
+            self.assertEqual(tuple(history), ("2025-01-01", "2025-01-02"))
+
+    def test_customer_inquiry_after_existing_store_launch_is_not_lost(self) -> None:
+        status, result = self._signal("customer_inquiry")
+        self.assertEqual(status, 200)
+        self.assertIs(result["launch_started"], False)
+        with db_session(self.db_path) as conn:
+            self.assertTrue(merchant_launch.progress(conn, self.merchant_id, self.binding_id)["customer_at"])
+            # Old versions persisted only the first ever inquiry for this binding.
+            conn.execute("insert or replace into merchant_launch_signals values(?,?,'customer_inquiry','2026-01-01')",
+                         (self.merchant_id, self.binding_id))
+            merchant_launch.begin(conn, self.merchant_id, "available")
+            self.assertEqual(merchant_launch.report(conn)[0]["customer_inquiries"], 0)
+            self.assertIsNone(merchant_launch.progress(conn, self.merchant_id, self.binding_id)["customer_at"])
+        for _ in range(2):
+            status, result = self._signal("customer_inquiry")
+            self.assertEqual(status, 200)
+            self.assertIs(result["launch_started"], True)
+        with db_session(self.db_path) as conn:
+            state = merchant_launch.progress(conn, self.merchant_id, self.binding_id)
+            self.assertGreaterEqual(state["customer_at"], state["started_at"])
+            self.assertEqual(merchant_launch.report(conn)[0]["customer_inquiries"], 1)
+            self.assertEqual(conn.execute("select first_at from merchant_launch_signals where event='customer_inquiry'").fetchone()[0], "2026-01-01")
 
     def test_registered_account_with_free_plan_grants_signed_publish(self) -> None:
         status, payload = self._publish()

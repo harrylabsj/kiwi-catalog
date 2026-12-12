@@ -99,11 +99,30 @@ def _require_owner_active(
         )
 
 
+def _check_publication_target(existing: dict[str, Any] | None, intent: str | None, digest: str) -> None:
+    """Check the row selected for upsert, including a reread after a uniqueness conflict."""
+    from kiwi_catalog.listings.quarantine import QUARANTINE_HOLD
+
+    hold = int(existing.get("governance_hold") or 0) if existing else 0
+    if hold == 1:
+        raise PermissionDenied("LISTINGS_GOVERNANCE_HOLD: administrator release is required")
+    if intent is None:  # Legacy republish may explicitly reactivate a withdrawn listing.
+        return
+    if intent == "update_active" and (existing is None or (existing["publication_state"] == ACTIVE and hold == 0)):
+        return
+    if (intent == "repair_quarantine" and existing is not None
+            and existing["publication_state"] == SUSPENDED and hold == QUARANTINE_HOLD
+            and existing["listing_digest"] != digest):
+        return
+    raise PermissionDenied("LISTINGS_PUBLICATION_INTENT_MISMATCH: listing state or digest does not permit this action")
+
+
 def publish_listing(
     conn: sqlite3.Connection,
     canonical: dict[str, Any],
     *,
     actor: str,
+    publication_intent: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """upsert 一条 listing（行级幂等，见模块 docstring）。
 
@@ -123,14 +142,8 @@ def publish_listing(
             conn, listing_type, owner_agent_id, str(upsert_key)
         )
 
-    if existing is not None and int(existing.get("governance_hold") or 0) == 1:
-        raise PermissionDenied("LISTINGS_GOVERNANCE_HOLD: administrator release is required")
-    from kiwi_catalog.listings.quarantine import QUARANTINE_HOLD
-
-    release_quarantine = (
-        existing is not None
-        and int(existing.get("governance_hold") or 0) == QUARANTINE_HOLD
-    )
+    digest = _compute_listing_digest(canonical)
+    _check_publication_target(existing, publication_intent, digest)
     # 审查 P2：名额治理此前只对 `runtime:` actor 生效——有账号的 legacy
     # owner-token 发布路径完全绕过 free-plan 名额。除 admin 运维处置外，只要
     # merchant 已有账号就统一校验（无账号的旧 owner-token 部署保持兼容）。
@@ -144,7 +157,6 @@ def publish_listing(
             existing_state=str(existing["publication_state"]) if existing else None,
         )
 
-    digest = _compute_listing_digest(canonical)
     fresh_until = _default_fresh_until(listing_type, canonical.get("fresh_until"))
     timestamp = now_iso()
     # 显式传参的键（listing_type/owner_agent_id/merchant_id）从内容字段中排除，
@@ -157,7 +169,6 @@ def publish_listing(
     }
 
     if existing is None:
-        created = True
         try:
             row = repo.insert_listing(
                 conn,
@@ -183,42 +194,35 @@ def publish_listing(
             if raced is None:
                 raise
             existing = raced
-            created = False
-            updated = repo.update_listing(
-                conn,
-                str(existing["listing_id"]),
-                updated_at=timestamp,
-                fresh_until=fresh_until,
-                listing_digest=digest,
-                **content_fields,
-            )
-            # 竞态重读已确认存在，update 后仍读空：事务窗口内不可能，但
-            # fail-closed——异常而非返回空行。
-            assert updated is not None
-            row = updated
-    else:
-        updated = repo.update_listing(
-            conn,
-            str(existing["listing_id"]),
-            updated_at=timestamp,
-            fresh_until=fresh_until,
-            listing_digest=digest,
-            **content_fields,
-        )
-        assert updated is not None  # update 后立即重读，事务窗口内必存在
-        row = updated
-        created = False
-    if release_quarantine:
+            _check_publication_target(existing, publication_intent, digest)
+        else:
+            return row, True
+
+    from kiwi_catalog.listings.quarantine import QUARANTINE_HOLD, is_quarantined
+
+    updated = repo.update_listing(
+        conn,
+        str(existing["listing_id"]),
+        updated_at=timestamp,
+        fresh_until=fresh_until,
+        listing_digest=digest,
+        **content_fields,
+    )
+    assert updated is not None  # update 后立即重读，事务窗口内必存在
+    row = updated
+    if is_quarantined(existing):
         # 内容隔离（hold=2）只要求商家用新内容重新发布；发布成功即解除隔离。
         # 管理员治理 hold（1）在函数入口已拒绝，不会被这里清掉。
-        conn.execute(
+        released = conn.execute(
             "update commerce_listings set governance_hold = 0, publication_state = ?"
             " where listing_id = ? and governance_hold = ?",
             (ACTIVE, str(row["listing_id"]), QUARANTINE_HOLD),
         )
+        if released.rowcount != 1:
+            raise PermissionDenied("LISTINGS_PUBLICATION_INTENT_MISMATCH: quarantine changed")
         row["governance_hold"] = 0
         row["publication_state"] = ACTIVE
-    return row, created
+    return row, False
 
 
 def withdraw_listing(

@@ -47,62 +47,118 @@ def begin(conn: sqlite3.Connection, merchant: str, capability: str) -> bool:
     ).rowcount == 1
 
 
+def _record(conn: sqlite3.Connection, merchant: str, binding: str, event: str, at: str) -> None:
+    conn.execute("insert or ignore into merchant_launch_signals values (?,?,?,?)", (merchant, binding, event, at))
+
+
 def published(conn: sqlite3.Connection, row: Any, binding_id: str) -> None:
     if row["listing_type"] != "product" or row["publication_state"] != "ACTIVE":
         return
-    # Invoked after request-level replay checks and within the publication transaction.
-    # A changed public digest is a new version, not a duplicate publish.
-    conn.execute(
+    # Keep the first publisher and its receipts intact for the cohort report.
+    merchant, listing, digest = row["merchant_id"], row["listing_id"], row["listing_digest"]
+    now = now_iso()
+    inserted = conn.execute(
         """insert into merchant_launch_products
            (merchant_id,agent_id,binding_id,listing_id,digest,published_at)
-           values(?,?,?,?,?,?) on conflict(merchant_id,listing_id,digest)
-           do update set duplicate_at=coalesce(duplicate_at,excluded.published_at)""",
-        (row["merchant_id"], row["owner_agent_id"], binding_id, row["listing_id"],
-         row["listing_digest"], now_iso()),
+           values(?,?,?,?,?,?) on conflict(merchant_id,listing_id,digest) do nothing""",
+        (merchant, row["owner_agent_id"], binding_id, listing, digest, now),
     )
+    if inserted.rowcount:
+        return
+    conn.execute(
+        """update merchant_launch_products set duplicate_at=coalesce(duplicate_at,?)
+           where merchant_id=? and listing_id=? and digest=?""", (now, merchant, listing, digest),
+    )
+    original = conn.execute(
+        """select p.binding_id, p.duplicate_at < m.started_at as prior_duplicate
+           from merchant_launch_products p left join merchant_launches m on m.merchant_id=p.merchant_id
+           where p.merchant_id=? and p.listing_id=? and p.digest=?""",
+        (merchant, listing, digest),
+    ).fetchone()
+    if original["prior_duplicate"]:
+        # Preserve the first-ever duplicate while counting this one in the launch cohort.
+        _record(conn, merchant, binding_id, "launch_duplicate", now)
+    if binding_id and binding_id != original["binding_id"]:
+        # Server-only event names: evidence for this additional binding, never a new first revision.
+        _record(conn, merchant, binding_id, f"published:{listing}:{digest}", now)
 
 
 def signal(conn: sqlite3.Connection, merchant: str, agent: str, binding: str,
-           event: str, listing: str, digest: str) -> None:
+           event: str, listing: str, digest: str) -> bool | None:
+    now = now_iso()
     if event in SIGNALS and not listing and not digest:
-        conn.execute("insert or ignore into merchant_launch_signals values (?,?,?,?)",
-                     (merchant, binding, event, now_iso()))
-        return
+        if event == "customer_inquiry":
+            started = conn.execute("select 1 from merchant_launches where merchant_id=?", (merchant,)).fetchone()
+            # Preserve first-ever inquiries without counting a pre-launch event in the same second.
+            phase = "launch_customer_inquiry" if started else "prelaunch_customer_inquiry"
+            _record(conn, merchant, binding, phase, now)
+            return bool(started)
+        _record(conn, merchant, binding, event, now)
+        return None
     if event not in ("found", "received") or not listing or not digest:
         raise ValidationError("invalid launch event")
     # Only a verified, current publisher can report its own exact active revision.
     # A received test implies the same-item search already succeeded.
-    now = now_iso()
-    updated = conn.execute(
-        """update merchant_launch_products set found_at=coalesce(found_at,?),
-           received_at=coalesce(received_at,?)
-           where merchant_id=? and agent_id=? and binding_id=? and listing_id=? and digest=?
-           and exists (select 1 from commerce_listings where merchant_id=? and owner_agent_id=?
-                       and listing_id=? and listing_digest=? and publication_state='ACTIVE')""",
-        (now, now if event == "received" else None, merchant, agent, binding, listing, digest,
-         merchant, agent, listing, digest),
-    )
-    if not updated.rowcount:
+    revision = conn.execute(
+        """select p.binding_id from merchant_launch_products p
+           join commerce_listings l on l.listing_id=p.listing_id and l.listing_digest=p.digest
+           and l.owner_agent_id=p.agent_id and l.merchant_id=p.merchant_id
+           where p.merchant_id=? and p.agent_id=? and p.listing_id=? and p.digest=?
+           and l.publication_state='ACTIVE'""", (merchant, agent, listing, digest),
+    ).fetchone()
+    if revision is None:
         raise PermissionDenied("launch receipt is not current")
+    if revision[0] == binding:
+        conn.execute(
+            """update merchant_launch_products set found_at=coalesce(found_at,?),
+               received_at=coalesce(received_at,?) where merchant_id=? and listing_id=? and digest=?""",
+            (now, now if event == "received" else None, merchant, listing, digest),
+        )
+        return None
+    if not conn.execute(
+        "select 1 from merchant_launch_signals where merchant_id=? and binding_id=? and event=?",
+        (merchant, binding, f"published:{listing}:{digest}"),
+    ).fetchone():
+        raise PermissionDenied("launch receipt is not current")
+    _record(conn, merchant, binding, f"found:{listing}:{digest}", now)
+    if event == "received":
+        _record(conn, merchant, binding, f"received:{listing}:{digest}", now)
+    return None
 
 
 def progress(conn: sqlite3.Connection, merchant: str, binding: str = "") -> dict[str, Any]:
     """Keep the cloud intent and the current binding distinct. A saved draft is not a listing."""
     start = conn.execute("select started_at from merchant_launches where merchant_id=?", (merchant,)).fetchone()
+    phase = "launch_customer_inquiry" if start else "prelaunch_customer_inquiry"
     events = dict(conn.execute(
-        "select event,first_at from merchant_launch_signals where merchant_id=? and binding_id=?",
-        (merchant, binding),
+        """select event,first_at from merchant_launch_signals where merchant_id=? and binding_id=?
+           and event in ('saved','customer_inquiry',?)""", (merchant, binding, phase),
     ))
+    customer = events.get("customer_inquiry")
+    if not customer or (start and customer < start[0]):
+        customer = events.get(phase)
     item = conn.execute(
-        """select p.published_at,p.found_at,p.received_at from merchant_launch_products p
+        """select coalesce(s.first_at,p.published_at) as published_at,p.found_at,p.received_at,
+                  p.listing_id,p.digest,p.binding_id
+           from merchant_launch_products p
            join commerce_listings l on l.listing_id=p.listing_id and l.listing_digest=p.digest
            and l.owner_agent_id=p.agent_id and l.merchant_id=p.merchant_id
-           where p.merchant_id=? and p.binding_id=? and l.publication_state='ACTIVE'
-           order by p.published_at desc, p.rowid desc limit 1""", (merchant, binding),
+           left join merchant_launch_signals s on s.merchant_id=p.merchant_id and s.binding_id=?
+           and s.event='published:'||p.listing_id||':'||p.digest
+           where p.merchant_id=? and (p.binding_id=? or s.first_at is not null) and l.publication_state='ACTIVE'
+           order by published_at desc, p.rowid desc limit 1""", (binding, merchant, binding),
     ).fetchone()
+    found, received = (item[1], item[2]) if item else (None, None)
+    if item and item["binding_id"] != binding:
+        key = f"{item['listing_id']}:{item['digest']}"
+        receipts = dict(conn.execute(
+            "select event,first_at from merchant_launch_signals where merchant_id=? and binding_id=? and event in (?,?)",
+            (merchant, binding, f"found:{key}", f"received:{key}"),
+        ))
+        found, received = receipts.get(f"found:{key}"), receipts.get(f"received:{key}")
     return {"started_at": start[0] if start else None, "saved_at": events.get("saved"),
-            "published_at": item[0] if item else None, "found_at": item[1] if item else None,
-            "received_at": item[2] if item else None, "customer_at": events.get("customer_inquiry")}
+            "published_at": item[0] if item else None, "found_at": found,
+            "received_at": received, "customer_at": customer}
 
 
 def report(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -114,11 +170,13 @@ def report(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             p.listing_id is not null published, p.found_at is not null found,
             p.received_at is not null received,
             (select min(first_at) from merchant_launch_signals s where s.merchant_id=m.merchant_id
-             and s.event='customer_inquiry' and s.first_at>=m.started_at) customer,
+             and s.event in ('customer_inquiry','launch_customer_inquiry') and s.first_at>=m.started_at) customer,
             (select count(distinct r.runtime_origin) from runtime_bindings r
              where r.merchant_id=m.merchant_id and r.created_at>=m.started_at)>1 multiple_instances,
-            exists(select 1 from merchant_launch_products d where d.merchant_id=m.merchant_id
-                   and d.duplicate_at>=m.started_at) duplicates,
+            (exists(select 1 from merchant_launch_products d where d.merchant_id=m.merchant_id
+                   and d.duplicate_at>=m.started_at)
+             or exists(select 1 from merchant_launch_signals s where s.merchant_id=m.merchant_id
+                   and s.event='launch_duplicate' and s.first_at>=m.started_at)) duplicates,
             exists(select 1 from merchant_launch_signals s where s.merchant_id=m.merchant_id
                    and s.event='test_published' and s.first_at>=m.started_at) test_published,
             exists(select 1 from merchant_launch_signals s where s.merchant_id=m.merchant_id

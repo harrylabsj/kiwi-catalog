@@ -98,7 +98,7 @@ def _verify_runtime_listing_signature(
     merchant_id: str,
     signed_fields: dict[str, Any],
     legacy_listing_digest: str | None = None,
-) -> tuple[str, str, str]:
+) -> tuple[str, str, str, dict[str, Any]]:
     from kiwi_catalog.a2a.request_signature import verify_runtime_request
 
     claims = _untrusted_jws_claims(signature)
@@ -131,14 +131,14 @@ def _verify_runtime_listing_signature(
     # nonce and binding checks still apply to either form.
     if legacy_listing_digest is not None and claims.get("listing_digest") == legacy_listing_digest:
         expected["listing_digest"] = legacy_listing_digest
-    verify_runtime_request(
+    verified = verify_runtime_request(
         conn,
         catalog_agent_id=agent_id,
         jws=signature,
         expected_fields=expected,
     )
 
-    return f"runtime:{agent_id}:{binding_id}", _runtime_listing_actor_key(agent_id, binding_id), binding_id
+    return f"runtime:{agent_id}:{binding_id}", _runtime_listing_actor_key(agent_id, binding_id), binding_id, verified
 
 
 def _require_current_listing_entitlement(
@@ -163,7 +163,7 @@ def _require_runtime_listing_grant(
     canonical: dict[str, Any],
     idempotency_key: str,
     legacy_canonical: dict[str, Any] | None,
-) -> tuple[str, str, str]:
+) -> tuple[str, str, str, str | None]:
     """Verify a signed listing publish and its live narrow entitlement."""
     from kiwi_catalog.a2a.enrollment_canonical import canonical_digest
 
@@ -171,7 +171,7 @@ def _require_runtime_listing_grant(
     merchant_id = str(canonical["merchant_id"])
     if not idempotency_key:
         raise ValidationError("Idempotency-Key is required for binding-signed listing publish")
-    actor, actor_key, binding_id = _verify_runtime_listing_signature(
+    actor, actor_key, binding_id, verified = _verify_runtime_listing_signature(
         conn,
         signature=str(payload.get("_binding_jws") or "").strip(),
         agent_id=agent_id,
@@ -184,7 +184,10 @@ def _require_runtime_listing_grant(
         legacy_listing_digest=canonical_digest(legacy_canonical) if legacy_canonical is not None else None,
     )
     _require_current_listing_entitlement(conn, agent_id, merchant_id, binding_id)
-    return actor, actor_key, binding_id
+    intent = verified.get("publication_intent")
+    if "publication_intent" in verified and intent not in ("update_active", "repair_quarantine"):
+        raise ValidationError("invalid signed publication_intent")
+    return actor, actor_key, binding_id, intent
 
 
 def _write_rate_limit_per_minute() -> int:
@@ -409,7 +412,7 @@ def v1_list_agent_listings(
                 "cursor": str(query.get("cursor") or "").strip(),
                 "freshness_state": freshness_state or "",
             }
-            _actor, actor_key, binding_id = _verify_runtime_listing_signature(
+            _actor, actor_key, binding_id, _ = _verify_runtime_listing_signature(
                 conn,
                 signature=binding_signature,
                 agent_id=owner_agent_id,
@@ -484,13 +487,14 @@ def v1_publish_listing(db_path: str | Path, payload: dict[str, Any]) -> dict[str
     # body owner token. Legacy token use is disabled by default.
     binding_signature = str(payload.get("_binding_jws") or "").strip()
     idempotency_key = api_idempotency.idempotency_key_from_payload(payload)
-    request_hash = _listing_request_hash(canonical)
+    intent = None
+    binding_id = ""
 
     response: dict[str, Any] = {}
     with db_session(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         if binding_signature:
-            actor, actor_key, _binding_id = _require_runtime_listing_grant(
+            actor, actor_key, binding_id, intent = _require_runtime_listing_grant(
                 conn, payload, canonical, idempotency_key, legacy_canonical
             )
         else:
@@ -502,9 +506,16 @@ def v1_publish_listing(db_path: str | Path, payload: dict[str, Any]) -> dict[str
             _reject_account_owner_token_listing(conn, str(canonical.get("merchant_id") or ""), actor)
             # 审查 P1-1：按验证后的 actor（owner/admin/runtime）分桶。
             actor_key = api_idempotency.catalog_write_actor_key(payload, actor=actor)
+        # Intent changes request identity, never the content digest. Old request
+        # hashes (including those with fresh_until) are valid only without intent.
+        request_hash = _listing_request_hash(
+            {**canonical, "publication_intent": intent} if intent is not None else canonical
+        )
         replayed = api_idempotency.replay_catalog_write_idempotency(
             conn, PUBLISH_ENDPOINT, actor_key, idempotency_key, request_hash,
-            compatible_request_hash=_listing_request_hash(legacy_canonical) if legacy_canonical is not None else None,
+            compatible_request_hash=(
+                _listing_request_hash(legacy_canonical) if intent is None and legacy_canonical is not None else None
+            ),
         )
         if replayed is not None:
             return replayed
@@ -517,7 +528,7 @@ def v1_publish_listing(db_path: str | Path, payload: dict[str, Any]) -> dict[str
         if replayed is not None:
             return replayed
         try:
-            row, created = _publish_listing_inline(conn, canonical, actor=actor)
+            row, created = _publish_listing_inline(conn, canonical, actor=actor, publication_intent=intent)
             response = {
                 "ok": True,
                 "listing": listing_record(row),
@@ -527,7 +538,7 @@ def v1_publish_listing(db_path: str | Path, payload: dict[str, Any]) -> dict[str
             api_idempotency.complete_catalog_write_idempotency(
                 conn, PUBLISH_ENDPOINT, actor_key, idempotency_key, request_hash, response
             )
-            merchant_launch.published(conn, row, _binding_id if binding_signature else "")
+            merchant_launch.published(conn, row, binding_id)
             usage_metrics.record_usage(conn, usage_metrics.METRIC_LISTING_PUBLISH)
         except Exception:
             api_idempotency.clear_catalog_write_idempotency_claim(
@@ -538,12 +549,12 @@ def v1_publish_listing(db_path: str | Path, payload: dict[str, Any]) -> dict[str
 
 
 def _publish_listing_inline(
-    conn: sqlite3.Connection, canonical: dict[str, Any], *, actor: str
+    conn: sqlite3.Connection, canonical: dict[str, Any], *, actor: str, publication_intent: str | None = None
 ) -> tuple[dict[str, Any], bool]:
     """事务窗口内 publish（service 层编排 + 审计）。"""
     from kiwi_catalog.listings.service import publish_listing
 
-    row, created = publish_listing(conn, canonical, actor=actor)
+    row, created = publish_listing(conn, canonical, actor=actor, publication_intent=publication_intent)
     append_catalog_audit(
         conn,
         str(row.get("owner_agent_id") or ""),
@@ -581,7 +592,7 @@ def v1_withdraw_listing(db_path: str | Path, listing_id: str, payload: dict[str,
             }
             if body_fields:
                 raise ValidationError("binding-signed listing withdraw body must be empty")
-            actor, actor_key, binding_id = _verify_runtime_listing_signature(
+            actor, actor_key, binding_id, _ = _verify_runtime_listing_signature(
                 conn,
                 signature=signature,
                 agent_id=owner_agent_id,
@@ -710,10 +721,14 @@ def launch_signal(db_path: str | Path, agent: str, payload: dict[str, Any]) -> d
         merchant = owner_agent_merchant_id(conn, agent)
         if not merchant:
             raise PermissionDenied("merchant required")
-        _, actor, binding = _verify_runtime_listing_signature(
+        _, actor, binding, _ = _verify_runtime_listing_signature(
             conn, signature=str(payload.get("_binding_jws") or ""), agent_id=agent, merchant_id=merchant,
             signed_fields={"path": f"/v1/agents/{agent}/launch-signals", "body_digest": canonical_digest(body)},
         )
         api_idempotency.enforce_agent_catalog_rate_limit(conn, "launch:" + actor, _write_rate_limit_per_minute())
-        merchant_launch.signal(conn, merchant, agent, binding, body["event"], body["listing_id"], body["digest"])
+        started = merchant_launch.signal(
+            conn, merchant, agent, binding, body["event"], body["listing_id"], body["digest"]
+        )
+        if body["event"] == "customer_inquiry":
+            return {"ok": True, "launch_started": started}
         return {"ok": True}
