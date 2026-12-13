@@ -216,6 +216,33 @@ class ListingsBindingAuthTest(unittest.TestCase):
         self.assertEqual(self._publish_intent("update_active", "legacy", body)[0], 409)
         self.assertEqual(self._publish_intent("update_active", "edit", self._body(title="Changed"))[0], 200)
 
+    def test_create_only_never_updates_or_reactivates_a_saved_product(self) -> None:
+        status, first = self._publish_intent("create_only", "first")
+        self.assertEqual(status, 200, first)
+        self.assertTrue(first["created"])
+        self.assertTrue(self._publish_intent("create_only", "first")[1]["idempotent"])
+        self.assertEqual(self._publish_intent("update_active", "first")[0], 409)
+        for state in ("ACTIVE", "WITHDRAWN", "SUSPENDED"):
+            with self.subTest(state=state):
+                with db_session(self.db_path) as conn:
+                    conn.execute("update commerce_listings set publication_state=?", (state,))
+                status, _ = self._publish_intent("create_only", "next-" + state, self._body(title="Other title"))
+                self.assertEqual(status, 403)
+                with db_session(self.db_path) as conn:
+                    row = conn.execute("select title,publication_state from commerce_listings").fetchone()
+                    self.assertEqual((row["title"], row["publication_state"]), (self._body()["title"], state))
+
+    def test_create_only_rechecks_the_unique_key_on_a_racing_insert(self) -> None:
+        from kiwi_catalog.listings import sqlite_repository as repo
+
+        self.assertEqual(self._publish()[0], 200)
+        with db_session(self.db_path) as conn:
+            row = repo.get_listing_by_upsert_key(conn, "product", self.agent_id, self._body()["source_product_ref"])
+        with mock.patch.object(repo, "get_listing_by_upsert_key", side_effect=[None, row]):
+            self.assertEqual(self._publish_intent("create_only", "race", self._body(title="Other title"))[0], 403)
+        with db_session(self.db_path) as conn:
+            self.assertEqual(conn.execute("select title from commerce_listings").fetchone()[0], self._body()["title"])
+
     def test_publication_intents_cannot_restore_non_target_states(self) -> None:
         changed = self._body(title="Repaired")
         self.assertEqual(self._publish_intent("repair_quarantine", "repair", changed)[0], 403)
@@ -597,6 +624,57 @@ class ListingsBindingAuthTest(unittest.TestCase):
             signature=self._compact_jws(stale_claims), query_string="limit=20",
         )
         self.assertEqual(status, 403, payload)
+
+    def test_conditional_withdraw_and_explicit_restore(self) -> None:
+        status, result = self._publish()
+        self.assertEqual(status, 200, result)
+        listing = result["listing"]
+        listing_id, digest = listing["listing_id"], listing["listing_digest"]
+        path = f"/v1/listings/{listing_id}/withdraw"
+
+        def withdraw(key, expected, actual=None):
+            body = {"expected_digest": expected}
+            proof = self._compact_jws({
+                "method": "POST", "path": path, "audience": "kiwi-catalog",
+                "agent_id": self.agent_id, "merchant_id": self.merchant_id, "binding_id": self.binding_id,
+                "key_id": self.key_id, "listing_id": listing_id, "body_digest": canonical_digest(body),
+                "idempotency_key": key, "issued_at": datetime.now(UTC).replace(microsecond=0).isoformat(),
+                "exp": (datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=90)).isoformat(),
+                "nonce": f"nonce-{uuid.uuid4().hex}",
+            })
+            return _call_route(self.app, "POST", path, actual or body, proof, key)
+
+        intent = {"action": "restore_withdrawn", "listing_id": listing_id, "expected_digest": digest}
+        changed = self._body(source_revision="restored-2")
+        self.assertEqual(self._publish_intent(intent, "active", changed)[0], 403)
+        self.assertEqual(withdraw("stale", "a" * 64)[0], 403)
+        self.assertEqual(withdraw("tampered", digest, {"expected_digest": "a" * 64})[0], 403)
+        status, body = withdraw("take-off", digest)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["listing"]["publication_state"], "WITHDRAWN")
+        self.assertTrue(withdraw("take-off", digest)[1]["idempotent"])
+        self.assertEqual(self._publish_intent(intent, "unchanged")[0], 403)
+        for key, changes in (("target", {"listing_id": "lst_other"}), ("hash", {"expected_digest": "b" * 64})):
+            self.assertEqual(self._publish_intent({**intent, **changes}, key, changed)[0], 403)
+        self.assertEqual(self._publish_intent({**intent, "claim": True}, "invalid", changed)[0], 400)
+        self.assertEqual(self._publish_intent(intent, "other-sku", self._body(source_product_ref="other"))[0], 403)
+        for state, hold in (("SUSPENDED", 0), ("WITHDRAWN", 1), ("WITHDRAWN", 2)):
+            with db_session(self.db_path) as conn:
+                conn.execute("update commerce_listings set publication_state=?,governance_hold=?", (state, hold))
+            self.assertEqual(self._publish_intent(intent, "guard", changed)[0], 403)
+        with db_session(self.db_path) as conn:
+            conn.execute("update commerce_listings set publication_state='WITHDRAWN',governance_hold=0")
+            conn.execute("update merchant_listing_entitlements set limit_override=1 where merchant_id=?", (self.merchant_id,))
+        self.assertEqual(self._publish(self._body(source_product_ref="full"), idempotency_key="fill")[0], 200)
+        self.assertEqual(self._publish_intent(intent, "restore", changed)[0], 403)
+        with db_session(self.db_path) as conn:
+            conn.execute("update merchant_listing_entitlements set limit_override=2 where merchant_id=?", (self.merchant_id,))
+        status, restored = self._publish_intent(intent, "restore", changed)
+        self.assertEqual(status, 200, restored)
+        self.assertEqual(restored["listing"]["listing_id"], listing_id)
+        self.assertEqual(restored["listing"]["publication_state"], "ACTIVE")
+        self.assertTrue(self._publish_intent(intent, "restore", changed)[1]["idempotent"])
+        self.assertEqual(withdraw("old-after-restoration", digest)[0], 403)
 
     def test_binding_signed_withdraw_is_idempotent_and_scope_limited(self) -> None:
         status, published = self._publish(idempotency_key="listing-idem-before-withdraw")

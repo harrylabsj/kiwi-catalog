@@ -27,6 +27,7 @@ import sqlite3
 from kiwi_catalog.services import merchant_launch
 import base64
 import json
+import re
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -48,7 +49,7 @@ from kiwi_catalog.listings.serialization import (
     listing_search_result,
     merchant_projection,
 )
-from kiwi_catalog.listings.service import owner_agent_merchant_id
+from kiwi_catalog.listings.service import PublicationIntent, owner_agent_merchant_id
 from kiwi_catalog.services import buyer_origin, buyer_search_events, buyer_stats, usage_metrics
 
 PUBLISH_ENDPOINT = "/v1/listings/publish"
@@ -163,7 +164,7 @@ def _require_runtime_listing_grant(
     canonical: dict[str, Any],
     idempotency_key: str,
     legacy_canonical: dict[str, Any] | None,
-) -> tuple[str, str, str, str | None]:
+) -> tuple[str, str, str, PublicationIntent]:
     """Verify a signed listing publish and its live narrow entitlement."""
     from kiwi_catalog.a2a.enrollment_canonical import canonical_digest
 
@@ -185,7 +186,16 @@ def _require_runtime_listing_grant(
     )
     _require_current_listing_entitlement(conn, agent_id, merchant_id, binding_id)
     intent = verified.get("publication_intent")
-    if "publication_intent" in verified and intent not in ("update_active", "repair_quarantine"):
+    if isinstance(intent, dict):
+        if (set(intent) != {"action", "listing_id", "expected_digest"}
+                or intent["action"] != "restore_withdrawn"
+                or not isinstance(intent["listing_id"], str)
+                or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", intent["listing_id"])
+                or not isinstance(intent["expected_digest"], str)
+                or not re.fullmatch("[a-f0-9]{64}", intent["expected_digest"])
+                or canonical["listing_type"] != "product" or not canonical.get("source_product_ref")):
+            raise ValidationError("invalid signed restore target")
+    elif "publication_intent" in verified and intent not in ("create_only", "update_active", "repair_quarantine"):
         raise ValidationError("invalid signed publication_intent")
     return actor, actor_key, binding_id, intent
 
@@ -487,7 +497,7 @@ def v1_publish_listing(db_path: str | Path, payload: dict[str, Any]) -> dict[str
     # body owner token. Legacy token use is disabled by default.
     binding_signature = str(payload.get("_binding_jws") or "").strip()
     idempotency_key = api_idempotency.idempotency_key_from_payload(payload)
-    intent = None
+    intent: PublicationIntent = None
     binding_id = ""
 
     response: dict[str, Any] = {}
@@ -549,7 +559,7 @@ def v1_publish_listing(db_path: str | Path, payload: dict[str, Any]) -> dict[str
 
 
 def _publish_listing_inline(
-    conn: sqlite3.Connection, canonical: dict[str, Any], *, actor: str, publication_intent: str | None = None
+    conn: sqlite3.Connection, canonical: dict[str, Any], *, actor: str, publication_intent: PublicationIntent = None
 ) -> tuple[dict[str, Any], bool]:
     """事务窗口内 publish（service 层编排 + 审计）。"""
     from kiwi_catalog.listings.service import publish_listing
@@ -570,10 +580,16 @@ def v1_withdraw_listing(db_path: str | Path, listing_id: str, payload: dict[str,
     listing_id = str(listing_id).strip()
     signature = str(payload.get("_binding_jws") or "").strip()
     idempotency_key = api_idempotency.idempotency_key_from_payload(payload)
-    request_hash = _listing_request_hash({"listing_id": listing_id, "action": "withdraw"})
+    expected = payload.get("expected_digest")
+    if "expected_digest" in payload and (not signature or not isinstance(expected, str)
+            or not re.fullmatch("[a-f0-9]{64}", expected)):
+        raise ValidationError("invalid signed withdrawal target")
+    precondition = {"expected_digest": expected} if expected is not None else {}
+    request_hash = _listing_request_hash({"listing_id": listing_id, "action": "withdraw", **precondition})
 
     response: dict[str, Any] = {}
     with db_session(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = repo.get_listing(conn, listing_id)
         if row is None:
             from kiwi_catalog.core.errors import NotFoundError
@@ -590,8 +606,8 @@ def v1_withdraw_listing(db_path: str | Path, listing_id: str, payload: dict[str,
                 key for key in payload
                 if key not in {"_binding_jws", "_auth_token", "_idempotency_key", "idempotency_key"}
             }
-            if body_fields:
-                raise ValidationError("binding-signed listing withdraw body must be empty")
+            if body_fields != set(precondition):
+                raise ValidationError("unexpected binding-signed withdrawal fields")
             actor, actor_key, binding_id, _ = _verify_runtime_listing_signature(
                 conn,
                 signature=signature,
@@ -601,7 +617,7 @@ def v1_withdraw_listing(db_path: str | Path, listing_id: str, payload: dict[str,
                     "method": "POST",
                     "path": f"/v1/listings/{listing_id}/withdraw",
                     "listing_id": listing_id,
-                    "body_digest": canonical_digest({}),
+                    "body_digest": canonical_digest(precondition),
                     "idempotency_key": idempotency_key,
                 },
             )
@@ -628,6 +644,11 @@ def v1_withdraw_listing(db_path: str | Path, listing_id: str, payload: dict[str,
         try:
             from kiwi_catalog.listings.service import withdraw_listing
 
+            if expected is not None and (
+                row["listing_digest"] != expected or row["publication_state"] != "ACTIVE"
+                or row["listing_type"] != "product" or row.get("governance_hold")
+            ):
+                raise PermissionDenied("LISTINGS_PUBLICATION_INTENT_MISMATCH")
             withdrawn = withdraw_listing(conn, listing_id, actor=actor, merchant_id=merchant_id)
             append_catalog_audit(
                 conn,

@@ -27,6 +27,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -44,13 +45,23 @@ from kiwi_catalog.db.session import db_session, now_iso
 from kiwi_catalog.core.errors import ConflictError
 
 
-def _enrollment_digest_guard(conn: Any, agent_id: str, binding_id: str, digest: str) -> Any:
+def _enrollment_digest_guard(conn: Any, agent_id: str, binding_id: str, digest: str, card: Any) -> Any:
     """Enrollment scope freezes the first public card digest to the approved preview."""
     row = conn.execute("select * from enrollments where catalog_agent_id=? and binding_id=?",
                        (agent_id, binding_id)).fetchone()
     if row is None:
         return None  # pre-enrollment bindings retain their legacy publication flow
-    scopes = __import__("json").loads(row["scopes_json"])
+    if row["status"] == "bound" or (row["status"] == "published"
+                                    and str(row["public_profile_revision"]).startswith("sha256:")):
+        from kiwi_catalog.services.enrollments import current_enrollment_grant
+        if isinstance(card, str):
+            try:
+                card = json.loads(card)
+            except ValueError as exc:
+                raise ConflictError("stored card is invalid") from exc
+        if not isinstance(card, dict) or current_enrollment_grant(conn, row, card=card) is None:
+            raise ConflictError("enrollment authorization or approved card changed")
+    scopes = json.loads(row["scopes_json"])
     agent = conn.execute("select administrative_state from catalog_agents where catalog_agent_id=?", (agent_id,)).fetchone()
     if (row["status"] not in ("bound", "published") or agent is None or agent["administrative_state"] != "active"
             or "card:publish" not in scopes or digest != row["approved_card_digest"]):
@@ -133,7 +144,7 @@ def create_card_publication(
             )
             actor = f"runtime:{actor_payload.get('binding_id', '')}"
             _enrollment_digest_guard(conn, agent_id, str(actor_payload.get("binding_id", "")),
-                                     str(publication.get("card_digest", "")))
+                                     str(publication.get("card_digest", "")), publication.get("agent_card"))
             created = create_card_revision(
                 conn,
                 catalog_agent_id=agent_id,
@@ -186,10 +197,11 @@ def activate_card_publication(
             },
         )
         actor = f"runtime:{actor_payload.get('binding_id', '')}"
-        version = conn.execute("select digest from agent_card_versions where catalog_agent_id=? and card_revision=?",
+        version = conn.execute("select digest,canonical_bytes from agent_card_versions where catalog_agent_id=? and card_revision=?",
                                (agent_id, revision)).fetchone()
         enrol = _enrollment_digest_guard(conn, agent_id, str(actor_payload.get("binding_id", "")),
-                                         str(version["digest"]) if version else "")
+                                         str(version["digest"]) if version else "",
+                                         version["canonical_bytes"] if version else None)
         result = activate_card(
             conn,
             catalog_agent_id=agent_id,

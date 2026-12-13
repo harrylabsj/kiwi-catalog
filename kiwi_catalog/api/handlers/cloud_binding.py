@@ -647,7 +647,7 @@ def _create_enrollment_binding(db_path: str | Path, agent_id: str, payload: dict
     from kiwi_catalog.a2a.request_signature import consume_request_nonce
     from kiwi_catalog.discovery.fetcher import FetchError, ProfileFetcher
     from kiwi_catalog.discovery.trust import TrustPolicy
-    from kiwi_catalog.services.enrollments import validate_public_jwk
+    from kiwi_catalog.services.enrollments import current_enrollment_grant, validate_public_jwk
 
     binding = _binding_required(payload)
     if not isinstance(binding.get("key_id"), str) or not binding["key_id"].strip():
@@ -705,6 +705,9 @@ def _create_enrollment_binding(db_path: str | Path, agent_id: str, payload: dict
         except PermissionDenied:
             _deny_logged(BIND_DIAG_POSSESSION_REPLAY, "validate_possession", agent_id)
             raise
+        if current_enrollment_grant(conn, row) is None:
+            _deny(BIND_DIAG_GRANT_UNAVAILABLE, "validate_grant", agent_id,
+                  "enrollment grant is expired or unavailable")
         if row["status"] == "bound" and row["binding_id"]:
             active = conn.execute("select status from runtime_bindings where binding_id=?", (row["binding_id"],)).fetchone()
             if active is None or active["status"] != "active" or agent["administrative_state"] != "active":
@@ -777,7 +780,9 @@ def _create_enrollment_binding(db_path: str | Path, agent_id: str, payload: dict
             if datetime.fromisoformat(str(challenge_request["expires_at"])) <= datetime.now(UTC):
                 _deny(BIND_DIAG_CHALLENGE_EXPIRED, "challenge_commit", agent_id,
                       "runtime endpoint challenge expired")
-            if row is None or row["status"] != "authorized" or row["grant_expires_at"] <= now_iso() or row["merchant_id"] != agent["merchant_id"] or agent["administrative_state"] != "active":
+            if (row is None or agent is None or row["status"] != "authorized" or row["grant_expires_at"] <= now_iso()
+                    or row["catalog_agent_id"] != agent_id or row["merchant_id"] != agent["merchant_id"]
+                    or agent["administrative_state"] != "active" or current_enrollment_grant(conn, row) is None):
                 _deny(BIND_DIAG_ENROLLMENT_CHANGED, "challenge_commit", agent_id,
                       "enrollment authorization changed during endpoint challenge")
             if hashlib.sha256(grant.encode()).hexdigest() != row["grant_hash"] or int(binding["generation"]) != int(row["generation"]) or int(binding["service_epoch"]) != int(row["service_epoch"]) or "runtime:bind" not in json.loads(row["scopes_json"]):
