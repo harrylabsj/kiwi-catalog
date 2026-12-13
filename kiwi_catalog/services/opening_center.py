@@ -1,0 +1,153 @@
+# Copyright 2026 harrylabsj
+# SPDX-License-Identifier: Apache-2.0
+"""Owner-side opening ledger. Call inside a transaction with a resolved session."""
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import sqlite3
+import time
+from typing import Any
+
+from kiwi_catalog.a2a.card_store import scan_publication_leaks
+from kiwi_catalog.a2a.enrollment_canonical import canonical_digest
+from kiwi_catalog.core.errors import ConflictError, NotFoundError, ValidationError
+from kiwi_catalog.db.session import now_iso
+
+ACTIONS = ("runtime:bind", "card:publish", "heartbeat")
+DIGEST = re.compile(r"sha256:[a-f0-9]{64}")
+CONSENT_TTL = 1800
+
+
+def audit(conn: sqlite3.Connection, opening: str, event: str, digest: str) -> None:
+    conn.execute("insert into opening_audit(opening_id,event,occurred_at,digest) values(?,?,?,?)",
+                 (opening, event, int(time.time()), digest))
+
+
+def require_new_store(conn: sqlite3.Connection, merchant: str, enrollment: str = "") -> None:
+    if conn.execute(
+        "select 1 from runtime_bindings where merchant_id=? "
+        "union all select 1 from commerce_listings where merchant_id=? "
+        "union all select 1 from card_publications c join catalog_agents a using(catalog_agent_id) "
+        "where a.merchant_id=? union all select 1 from enrollments where merchant_id=? "
+        "and enrollment_id<>? limit 1", (merchant, merchant, merchant, merchant, enrollment),
+    ).fetchone():
+        raise ConflictError("resolve existing store or enrollment first")
+
+
+def _intent(body: dict[str, Any], account: dict[str, Any]) -> dict[str, Any]:
+    if not {"request_id", "profile"} <= set(body) <= {"request_id", "profile", "batch"}:
+        raise ValidationError("expected request_id, profile and optional batch")
+    request = body["request_id"]
+    profile = body["profile"]
+    if not isinstance(request, str) or not re.fullmatch("[A-Za-z0-9_-]{16,96}", request):
+        raise ValidationError("invalid opening request id")
+    limits = {"name": 80, "description": 1000, "organization": 200, "version": 64}
+    if not isinstance(profile, dict) or set(profile) != set(limits):
+        raise ValidationError("invalid opening profile")
+    for key, limit in limits.items():
+        value = profile[key]
+        if (not isinstance(value, str) or not value.strip() or value != value.strip()
+                or len(value) > limit or not value.isprintable()):
+            raise ValidationError("invalid opening profile field")
+    if scan_publication_leaks(profile):
+        raise ValidationError("private information in opening profile")
+    if "batch" in body:
+        batch = body["batch"]
+        if (not isinstance(batch, dict) or set(batch) != {"digest", "rows"}
+                or not isinstance(batch["digest"], str) or not DIGEST.fullmatch(batch["digest"])
+                or type(batch["rows"]) is not int or not 0 < batch["rows"] <= 1048576):
+            raise ValidationError("expected file digest and row count only")
+    return {"purpose": "kiwi.opening-intent.v1", "account_id": account["account_id"],
+            "merchant_id": account["merchant_id"], "actions": list(ACTIONS), **body}
+
+
+def _create(conn: sqlite3.Connection, account: dict[str, Any], body: dict[str, Any]) -> str:
+    intent = _intent(body, account)
+    digest = canonical_digest(intent)
+    prior = conn.execute("select opening_id,intent_digest from opening_intents where account_id=? and request_id=?",
+                         (account["account_id"], body["request_id"])).fetchone()
+    if prior:
+        if prior["intent_digest"] != digest:
+            raise ConflictError("request already used with different content")
+        return str(prior["opening_id"])
+    merchant = account["merchant_id"]
+    if conn.execute("select 1 from opening_intents where merchant_id=? and canceled_at is null",
+                    (merchant,)).fetchone():
+        raise ConflictError("resume existing opening")
+    require_new_store(conn, merchant)
+    opening = "opn_" + secrets.token_urlsafe(24)
+    conn.execute("insert into opening_intents(opening_id,merchant_id,account_id,request_id,intent_json,"
+                 "intent_digest,created_at) values(?,?,?,?,?,?,?)",
+                 (opening, merchant, account["account_id"], body["request_id"], json.dumps(intent),
+                  digest, int(time.time())))
+    audit(conn, opening, "created", digest)
+    return opening
+
+
+def _view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    opening = row["opening_id"]
+    intent = json.loads(row["intent_json"])
+    consent = conn.execute("select * from opening_consents where opening_id=?", (opening,)).fetchone()
+    evidence = conn.execute("select * from deployment_evidence where opening_id=?", (opening,)).fetchone()
+    now = int(time.time())
+    status = "awaiting_consent"
+    if row["canceled_at"] is not None:
+        status = "canceled"
+    elif consent and now >= consent["expires_at"] and (not evidence or evidence["consumed_at"] is None):
+        status = "expired"
+    elif evidence:
+        enrollment = conn.execute("select status,expires_at,grant_expires_at from enrollments where enrollment_id=?",
+                                  (evidence["enrollment_id"],)).fetchone()
+        status = "needs_review"
+        if enrollment and evidence["consumed_at"] is not None:
+            status = enrollment["status"]
+            if status == "authorized" and enrollment["grant_expires_at"] <= now_iso():
+                status = "expired"
+        elif enrollment and enrollment["status"] == "ready_for_authorization":
+            status = ("issued" if now < json.loads(evidence["approval_json"])["expires_at"]
+                      and now_iso() < enrollment["expires_at"] else "expired")
+    elif consent:
+        status = "awaiting_deployment"
+    return {"__no_store__": True, "opening_id": opening, "intent_digest": row["intent_digest"], "status": status,
+            "profile": intent["profile"], "batch": intent.get("batch"), "actions": intent["actions"],
+            "merchant_id": row["merchant_id"], "consent_expires_at": consent["expires_at"] if consent else None}
+
+
+def owner_operation(conn: sqlite3.Connection, account: dict[str, Any], operation: str,
+                    opening: str, body: dict[str, Any]) -> dict[str, Any]:
+    if operation == "create":
+        opening = _create(conn, account, body)
+    row = conn.execute("select * from opening_intents where account_id=? and merchant_id=? and "
+                       "((?='current' and canceled_at is null) or opening_id=?)",
+                       (account["account_id"], account["merchant_id"], opening, opening)).fetchone()
+    if not row:
+        raise NotFoundError("opening not found")
+    if operation in ("create", "read"):
+        return _view(conn, row)
+    if opening == "current" or body != {"intent_digest": row["intent_digest"]}:
+        raise ConflictError("confirmation must match the exact opening")
+    if operation == "confirm":
+        view = _view(conn, row)
+        if view["status"] in ("canceled", "expired", "needs_review"):
+            raise ConflictError("opening cannot be confirmed")
+        if view["status"] == "awaiting_consent":
+            require_new_store(conn, row["merchant_id"])
+            now = int(time.time())
+            conn.execute("insert into opening_consents(opening_id,intent_digest,confirmed_at,expires_at) "
+                         "values(?,?,?,?)", (opening, row["intent_digest"], now, now + CONSENT_TTL))
+            audit(conn, opening, "confirmed", row["intent_digest"])
+    elif operation == "cancel" and row["canceled_at"] is None:
+        from kiwi_catalog.services.store_opening import _cancel_before_publication
+
+        link = conn.execute("select * from deployment_evidence where opening_id=?", (opening,)).fetchone()
+        if link:
+            device = conn.execute("select * from enrollments where enrollment_id=?", (link["enrollment_id"],)).fetchone()
+            if not device:
+                raise ConflictError("missing original enrollment")
+            _cancel_before_publication(conn, device, json.loads(link["approval_json"]))
+        conn.execute("update opening_intents set canceled_at=? where opening_id=?", (int(time.time()), opening))
+        audit(conn, opening, "canceled", row["intent_digest"])
+    return owner_operation(conn, account, "read", opening, {})

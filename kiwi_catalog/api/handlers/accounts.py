@@ -1000,3 +1000,28 @@ def authorize_enrollment(
         return service.authorize(conn, row, account, str(payload.get("user_code") or ""),
                                  str(agent["catalog_agent_id"]), handoff=payload.get("handoff"),
                                  session_token=_session_token(payload))
+
+
+def store_opening(db_path: str | Path, payload: dict[str, Any], operation: str,
+                  opening_id: str = "") -> dict[str, Any]:
+    """Cookie-only owner channel. The issuer and host evidence have no HTTP route."""
+    import os
+    from urllib.parse import urlsplit
+
+    from kiwi_catalog.core.errors import PermissionDenied
+    from kiwi_catalog.services.opening_center import owner_operation
+
+    token = accounts_service.session_token_from_cookie(str(payload.get("_cookie") or ""))
+    if not token:
+        raise AuthError("login required")
+    if operation != "read":
+        base = os.environ.get("KIWI_CATALOG_PUBLIC_BASE_URL", "").rstrip("/")
+        if not base.startswith("https://") or base != "https://" + urlsplit(base).netloc or payload.get("_origin") != base:
+            raise PermissionDenied("same-origin owner confirmation required")
+    body = {key: val for key, val in payload.items() if not key.startswith("_")}
+    with db_session(db_path) as conn:
+        conn.execute("begin" if operation == "read" else "begin immediate")
+        account = accounts_service.resolve_session(conn, token)
+        if not account or account["status"] != "active" or account["email_verified"] != 1 or not account["merchant_id"]:
+            raise AuthError("verified merchant session required")
+        return owner_operation(conn, account, operation, opening_id, body)

@@ -146,7 +146,21 @@ def approve_if_verified(conn: sqlite3.Connection, enrollment: sqlite3.Row) -> bo
 
     if enrollment["status"] != "ready_for_authorization" or enrollment["expires_at"] <= now_iso():
         return False
-    proof = _receipt(enrollment["enrollment_id"])
+    from kiwi_catalog.services.opening_center import audit, require_new_store
+    from kiwi_catalog.services.opening_issuer import managed_approval
+
+    opening, proof = managed_approval(conn, enrollment["enrollment_id"])
+    if not opening:
+        proof = _receipt(enrollment["enrollment_id"])
+        if proof and isinstance(proof.get("merchant_id"), str) and conn.execute(
+            "select 1 from opening_intents where merchant_id=?", (proof["merchant_id"],),
+        ).fetchone():
+            return False
+    elif proof:
+        try:
+            require_new_store(conn, proof["merchant_id"], enrollment["enrollment_id"])
+        except ConflictError:
+            return False
     if proof is None or not _matches_target(enrollment, proof):
         return False
     if not proof["issued_at"] <= int(time.time()) < proof["expires_at"]:
@@ -190,6 +204,12 @@ def approve_if_verified(conn: sqlite3.Connection, enrollment: sqlite3.Row) -> bo
         "enrollment_id": enrollment["enrollment_id"], "app_id": proof["app_id"],
         "approval_digest": canonical_digest(proof),
     })
+    if opening:
+        changed = conn.execute("update deployment_evidence set consumed_at=? where opening_id=? and consumed_at is null",
+                               (int(time.time()), opening)).rowcount
+        if changed != 1:
+            raise ConflictError("opening already consumed")
+        audit(conn, opening, "consumed", canonical_digest(proof))
     return True
 
 
@@ -210,6 +230,8 @@ def cancel_opening(db_path: str | Path, enrollment_id: str) -> dict[str, Any]:
                 or not proof["issued_at"] <= notice["issued_at"] <= int(time.time())
                 < notice["expires_at"] <= notice["issued_at"] + MAX_TTL):
             raise ValidationError("invalid or expired opening cancellation")
+        if conn.execute("select 1 from deployment_evidence where enrollment_id=?", (enrollment_id,)).fetchone():
+            raise ConflictError("use the account opening cancellation")
         return _cancel_before_publication(conn, row, proof)
 
 
@@ -227,7 +249,9 @@ def _cancel_before_publication(
     if status == "ready_for_authorization":
         # Before the first poll the device has no owner. Require the matching
         # issuer receipt, without granting anything or creating a catalog agent.
-        original = _receipt(enrollment_id)
+        managed = conn.execute("select approval_json from deployment_evidence where enrollment_id=?",
+                               (enrollment_id,)).fetchone()
+        original = json.loads(managed[0]) if managed else _receipt(enrollment_id)
         if original is None or canonical_digest(original) != digest:
             raise conflict
     else:
