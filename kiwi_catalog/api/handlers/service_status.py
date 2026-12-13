@@ -139,13 +139,15 @@ def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, An
         published = publication is not None and str(publication["publication_state"]) == "ACTIVE"
         # Only a unique, account-owned active store can be selected for recovery.
         # This public identifier is a lookup hint, never an authorization grant.
-        recoverable = (
+        recovery_hint = {}
+        if (
             len(candidates) == 1 and binding is not None and binding["status"] == "active"
             and account["status"] == "active" and account["email_verified"] == 1
             and agent is not None and agent["administrative_state"] == "active"
             and published and enrollment_status == "published" and enrollment is not None
             and enrollment["catalog_agent_id"] == binding["catalog_agent_id"]
-        )
+        ):
+            recovery_hint["agent_id"] = str(binding["catalog_agent_id"])
         return {
             "ok": True,
             "account": {
@@ -159,7 +161,7 @@ def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, An
             },
             "card": {
                 "published": published,
-                **({"agent_id": str(binding["catalog_agent_id"])} if recoverable else {}),
+                **recovery_hint,
                 "origin": _origin(str(binding["runtime_origin"] or "")) if binding is not None and published else "",
                 "verification_level": verification_level,
             },
