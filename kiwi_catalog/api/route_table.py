@@ -563,6 +563,8 @@ RouteEntry({"POST"}, "/v1/accounts/enrollments/{enrollment_id}/authorize",
           )),
 RouteEntry({"POST"}, "/v1/enrollments/device",
           lambda db_path, payload, query, **kw: enrollment_handlers.create_device(db_path, payload)),
+RouteEntry({"POST"}, "/v1/enrollments/device/opening-status",
+          lambda db_path, payload, query, **kw: enrollment_handlers.opening_status(db_path, payload)),
 RouteEntry({"POST"}, "/v1/enrollments/device/token",
           lambda db_path, payload, query, **kw: enrollment_handlers.device_token(db_path, payload)),
 RouteEntry(
@@ -1042,6 +1044,10 @@ def _v1_account_disconnect_binding(db_path, catalog_agent_id, payload):
 
 def _v1_create_device_enrollment(db_path, payload):
     return enrollment_handlers.create_device(db_path, payload)
+
+
+def _v1_device_opening_status(db_path, payload):
+    return enrollment_handlers.opening_status(db_path, payload)
 
 
 def _v1_device_enrollment_token(db_path, payload):

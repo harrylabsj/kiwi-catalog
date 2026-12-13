@@ -439,3 +439,50 @@ def _check_exp(signed: dict[str, Any]) -> None:
             raise ValidationError("signature expired or has excessive lifetime")
     except ValueError as exc:
         raise ValidationError("signature exp is missing or malformed") from exc
+
+
+def opening_status(conn: sqlite3.Connection, enrollment_id: str, signature: str) -> dict[str, str]:
+    """Read the original first-store decision. No approval, grant, bind or publish side effects."""
+    from kiwi_catalog.core.errors import PermissionDenied
+
+    row = conn.execute("select * from enrollments where enrollment_id=?", (enrollment_id,)).fetchone()
+    if row is None or not re.fullmatch(r"sha256:[0-9a-f]{64}", row["public_profile_revision"]):
+        raise PermissionDenied("opening result unavailable")
+    signed = verify_binding_possession(jws=signature, public_jwk=json.loads(row["key_jwk_json"]), expected_fields={
+        "method": "POST", "path": "/v1/enrollments/device/opening-status", "audience": "kiwi-catalog",
+        "enrollment_id": enrollment_id, "device_code_hash": row["device_code_hash"],
+        "public_profile_revision": row["public_profile_revision"],
+        "key_thumbprint": row["key_thumbprint"], "key_id": row["key_id"],
+    })
+    _check_exp(signed)
+    nonce = str(signed.get("nonce", ""))
+    consume_request_nonce(conn, key_id=row["key_id"], nonce=nonce, issued_at=str(signed.get("issued_at", "")))
+    result = "unverified"
+    if row["status"] == "canceled":
+        # A portal pause, an administrator action and a signed first-store
+        # withdrawal all stop enrollment. Only the last one proves withdrawal.
+        if conn.execute(
+            "select 1 from audit_events where event='store_opening_canceled' "
+            "and json_extract(details_json,'$.enrollment_id')=? "
+            "and json_extract(details_json,'$.catalog_agent_id')=? limit 1",
+            (enrollment_id, row["catalog_agent_id"]),
+        ).fetchone():
+            result = "canceled"
+    elif row["status"] == "ready_for_authorization" and row["expires_at"] > now_iso():
+        result = "pending"
+    elif (row["status"] in {"authorized", "bound"} and current_enrollment_grant(conn, row) is not None
+          and conn.execute(
+              "select 1 from audit_events where event='store_opening_approved' "
+              "and json_extract(details_json,'$.enrollment_id')=? "
+              "and json_extract(details_json,'$.catalog_agent_id')=? limit 1",
+              (enrollment_id, row["catalog_agent_id"]),
+          ).fetchone()):
+        if row["status"] == "authorized" and row["grant_expires_at"] > now_iso():
+            result = "pending"
+        elif row["status"] == "bound" and conn.execute(
+            "select 1 from runtime_bindings where binding_id=? and catalog_agent_id=? and status='active' "
+            "and binding_version=? and (expires_at='' or expires_at>?)",
+            (row["binding_id"], row["catalog_agent_id"], row["expected_binding_version"], now_iso()),
+        ).fetchone():
+            result = "pending"
+    return {"opening_status": result, "request_nonce": nonce}

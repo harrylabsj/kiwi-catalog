@@ -83,3 +83,12 @@ python -m pytest -q tests/test_store_opening.py tests/test_enrollment_pairing.py
 4. 提交在同一事务中取消申请、递增授权代次并记审计。若已绑定，只撤销该申请的原绑定并同步端点，保留已写入的名片草稿。成功返回 `status=canceled`。首次 `changed=true`，重复处理返回 `changed=false`。已经公开、人工配对、换绑冲突或其他不匹配按冲突处理。已公开店铺另走本人确认的暂停、撤回或断开流程。
 
 本地回归见 `tests/test_store_opening.py`。跨仓测试在 Kiwi 仓库执行 `node scripts/verify-store-journey.mjs --cancel-before-publish --restart --lost-deployment`。模拟签发只在测试临时目录中进行。客户端目前能确认名片未核实，不能仅凭通用失败提示认定开店许可已撤销。
+
+## 原设备只读查询开店进度
+
+在获得商家读权限的原实例侧，使用 `POST /v1/enrollments/device/opening-status` 查询首次开店。它和领用许可的 `/device/token` 分开，查询只记录请求频率和防重放信息，不读取待领用的许可文件，不发放凭据，不创建店铺、绑定或名片。
+
+- 正文只有 `enrollment_id`。沿用设备接入的签名头和原私钥，签名覆盖请求方法、上述固定路径、`kiwi-catalog` 受众、原接入编号、设备码摘要、应用资料版本摘要、密钥编号和指纹、签发时间、失效时间及随机数。无需在正文或 URL 提交设备码和接入凭据。
+- 有效应答只有 `request_nonce` 和 `opening_status`。原设备须核对本次随机数。拒绝不匹配的实例、版本、密钥或重放。读不到、响应不完整、旧目录不支持或网络中断均按待核实处理。
+- `pending` 表示原请求尚在有效授权窗口，或自动授权及原账号仍有效并在等待首次公开。它不授予权限。只有原申请的取消状态和独立签发方的撤销审计一致时才返回 `canceled`。普通治理暂停、已公开、授权失效等均返回 `unverified`。营业、名片公开和商品上架仍分别核对各自的原始回执。
+- 先更新 Catalog，再更新原应用和桌面端。查询失败时不降级调用授权轮询。正式平台的应用归属证明及签发方投递流程仍须独立验收。
