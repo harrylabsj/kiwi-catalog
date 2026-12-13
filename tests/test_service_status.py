@@ -216,6 +216,24 @@ class ServiceStatusApiTest(unittest.TestCase):
         self.assertEqual(a["listings"], {"used": 1, "total": 5, "plan": "lite", "plan_label": "Lite"})
         self.assertEqual(b["presence"]["state"], "stale")
         self.assertNotIn("mkt_b", json.dumps(a))
+        self.assertEqual(a["card"]["agent_id"], "cagt_mkt_a")
+        self.assertEqual(b["card"]["agent_id"], "cagt_mkt_b")
+        def merchant_card():
+            return _call(self.app, "Bearer " + self.tokens["mkt_a"])[1]["card"]
+        with db_session(self.db_path) as conn:
+            conn.execute("update card_publications set publication_state='PAUSED' where catalog_agent_id='cagt_mkt_a'")
+            conn.commit()
+        self.assertNotIn("agent_id", merchant_card())
+        with db_session(self.db_path) as conn:
+            conn.execute("update card_publications set publication_state='ACTIVE' where catalog_agent_id='cagt_mkt_a'")
+            conn.execute("update merchant_accounts set email_verified=0 where merchant_id='mkt_a'")
+            conn.commit()
+        self.assertNotIn("agent_id", merchant_card())
+        with db_session(self.db_path) as conn:
+            conn.execute("update merchant_accounts set email_verified=1 where merchant_id='mkt_a'")
+            conn.execute("update runtime_bindings set merchant_id='mkt_a' where merchant_id='mkt_b'")
+            conn.commit()
+        self.assertNotIn("agent_id", merchant_card())
 
 
 if __name__ == "__main__":

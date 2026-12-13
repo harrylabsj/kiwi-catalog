@@ -78,16 +78,17 @@ def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, An
         if account is None:
             raise NotFoundError("merchant account not found")
 
-        binding = conn.execute(
+        candidates = conn.execute(
             "select binding_id,catalog_agent_id,runtime_origin,status from runtime_bindings "
-            "where merchant_id=? and status<>'revoked' order by binding_version desc limit 1",
+            "where merchant_id=? and status<>'revoked' order by binding_version desc limit 2",
             (merchant_id,),
-        ).fetchone()
+        ).fetchall()
+        binding = candidates[0] if candidates else None
         agent = None
         publication = None
         if binding is not None:
             agent = conn.execute(
-                "select catalog_agent_id,freshness_state,last_seen_at,verification_level "
+                "select catalog_agent_id,freshness_state,last_seen_at,verification_level,administrative_state "
                 "from catalog_agents where catalog_agent_id=? and merchant_id=?",
                 (str(binding["catalog_agent_id"]), merchant_id),
             ).fetchone()
@@ -136,6 +137,15 @@ def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, An
         enrollment_status = _onboarding_status(enrollment, publication)
         awaiting = enrollment is not None and enrollment_status == "awaiting_merchant_confirmation"
         published = publication is not None and str(publication["publication_state"]) == "ACTIVE"
+        # Only a unique, account-owned active store can be selected for recovery.
+        # This public identifier is a lookup hint, never an authorization grant.
+        recoverable = (
+            len(candidates) == 1 and binding is not None and binding["status"] == "active"
+            and account["status"] == "active" and account["email_verified"] == 1
+            and agent is not None and agent["administrative_state"] == "active"
+            and published and enrollment_status == "published" and enrollment is not None
+            and enrollment["catalog_agent_id"] == binding["catalog_agent_id"]
+        )
         return {
             "ok": True,
             "account": {
@@ -149,6 +159,7 @@ def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, An
             },
             "card": {
                 "published": published,
+                **({"agent_id": str(binding["catalog_agent_id"])} if recoverable else {}),
                 "origin": _origin(str(binding["runtime_origin"] or "")) if binding is not None and published else "",
                 "verification_level": verification_level,
             },

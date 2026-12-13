@@ -1,0 +1,399 @@
+# Copyright 2026 harrylabsj
+# SPDX-License-Identifier: Apache-2.0
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest import mock
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from kiwi_catalog.a2a.enrollment_canonical import canonical_bytes, canonical_digest
+from kiwi_catalog.db.session import db_session
+from kiwi_catalog.discovery.fetcher import FetchResult, ProfileFetcher
+from tests.test_cloud_binding import _b64url, _call, _jws
+from tests.test_enrollment_security import EnrollmentFixture, RUNTIME_ORIGIN
+
+
+class StoreOpeningTests(EnrollmentFixture):
+    def setUp(self):
+        super().setUp()
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.signer = Ed25519PrivateKey.generate()
+        self.enrollment = "enr_new_store"
+        self.device, self.digest = self._insert_enrollment(
+            enrollment_id=self.enrollment, status="ready_for_authorization"
+        )
+        with db_session(self.db_path) as conn:
+            account = conn.execute(
+                "select account_id from merchant_accounts where merchant_id=?", (self.merchant_id,)
+            ).fetchone()
+        self.origin = "https://trial.app.workbuddy.host"
+        self.signature = {
+            "type": "kiwi-http-message-signature", "algorithm": "ed25519", "keyid": RUNTIME_ORIGIN,
+            "publicKeyPem": self.private_key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode(),
+        }
+        self.env = mock.patch.dict(os.environ, {
+            "KIWI_CATALOG_OPENING_PUBLIC_KEY_HEX": self.signer.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex(),
+            "KIWI_CATALOG_OPENING_RECEIPTS": self.directory.name,
+            "KIWI_CATALOG_PUBLIC_BASE_URL": "https://catalog.test",
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        now = int(time.time())
+        self.approval = {
+            "purpose": "kiwi.open-new-store.v1", "audience": "https://catalog.test",
+            "account_id": account[0], "merchant_id": self.merchant_id, "app_id": "my-app",
+            "enrollment_id": self.enrollment, "runtime_origin": self.origin, "key_thumbprint": self.thumbprint,
+            "generation": 1, "service_epoch": 7,
+            "actions": ["runtime:bind", "card:publish", "heartbeat"], "issued_at": now, "expires_at": now + 180,
+        }
+
+        self.store_preview(self.signature)
+
+    def store_preview(self, signature):
+        preview = {"name": "Security Merchant A", "description": "public", "skills": [],
+                   "url": self.origin, "version": "1.0.0",
+                   "supportedInterfaces": [{"url": self.origin + "/a2a", "protocolBinding": "JSONRPC",
+                                            "protocolVersion": "1.0"}],
+                   "securitySchemes": {"kiwi-signature": signature}}
+        self.preview = preview
+        self.approval["card_digest"] = canonical_digest(preview)
+        revision = canonical_digest({
+            "purpose": "kiwi.workbuddy-opening-profile.v1", "app_id": "my-app",
+            "runtime_origin": self.origin, "key_thumbprint": self.thumbprint,
+            "generation": 1, "service_epoch": 7, "card_digest": self.approval["card_digest"],
+        })
+        with db_session(self.db_path) as conn:
+            conn.execute(
+                "update enrollments set merchant_id='',catalog_agent_id='',runtime_origin=?,a2a_endpoint=?,"
+                "grant_hash='',grant_expires_at='',approved_card_digest='',scopes_json='[]',"
+                "public_preview_json=?,public_profile_revision=? where enrollment_id=?",
+                (self.origin, self.origin + "/a2a", json.dumps(preview), revision, self.enrollment),
+            )
+
+    def receipt(self, signer=None, **updates):
+        body = {**self.approval, **updates}
+        signature = (signer or self.signer).sign(canonical_bytes(body))
+        path = Path(self.directory.name) / (self.enrollment + ".json")
+        path.write_text(json.dumps({"approval": body, "signature": signature.hex()}))
+
+    def poll(self, expected_status=200, **extras):
+        fields = {
+            "method": "POST", "path": "/v1/enrollments/device/token", "audience": "kiwi-catalog",
+            "device_code_hash": self.digest, "key_id": RUNTIME_ORIGIN, "key_thumbprint": self.thumbprint,
+            "exp": (datetime.now(UTC) + timedelta(seconds=30)).isoformat(),
+        }
+        signature = _jws(self.private_pem, RUNTIME_ORIGIN, fields)
+        status, result = _call(self.app, "POST", "/v1/enrollments/device/token",
+                               {"device_code": self.device, **extras}, signature=signature)
+        self.assertEqual(status, expected_status, result)
+        return result
+
+    def test_verified_approval_is_scoped_and_idempotent(self):
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+        self.receipt()
+        grant = self.poll()
+        self.assertEqual(grant["merchant_id"], self.merchant_id)
+        self.assertEqual(grant["approved_card_digest"], self.approval["card_digest"])
+        self.assertEqual(grant["grant"], self.poll()["grant"])
+        self.assertNotIn("user_code", grant)
+
+    def test_body_assertions_wrong_authority_and_mutated_claims_are_ignored(self):
+        self.assertEqual(self.poll(approval=self.approval)["error"], "authorization_pending")
+        self.receipt(Ed25519PrivateKey.generate())
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+        for updates in [
+            {"key_thumbprint": "different"}, {"card_digest": "other"}, {"generation": True},
+            {"service_epoch": 6}, {"enrollment_id": "other"}, {"audience": "https://other.test"},
+            {"merchant_id": "not-this-merchant"}, {"account_id": 999999}, {"app_id": ""},
+            {"expires_at": 1}, {"expires_at": self.approval["issued_at"] + 301}, {"actions": ["runtime:bind"]},
+            {"runtime_origin": "https://not-this-store.test"},
+        ]:
+            with self.subTest(updates=updates):
+                self.receipt(**updates)
+                self.assertEqual(self.poll()["error"], "authorization_pending")
+
+    def test_wrong_but_well_formed_app_cannot_claim_or_consume_the_correct_enrollment(self):
+        self.receipt(app_id="other-verified-app")
+        self.assertEqual(self.poll(app_id="my-app")["error"], "authorization_pending")
+        with db_session(self.db_path) as conn:
+            row = conn.execute("select status,merchant_id,catalog_agent_id,grant_hash from enrollments "
+                               "where enrollment_id=?", (self.enrollment,)).fetchone()
+            self.assertEqual(tuple(row)[:3], ("ready_for_authorization", "", ""))
+            self.assertFalse(row[3])
+        self.receipt()
+        self.assertEqual(self.poll()["merchant_id"], self.merchant_id)
+
+    def test_manual_or_missing_revision_cannot_be_upgraded_by_an_automatic_receipt(self):
+        self.receipt()
+        for value in ("1", "", "profile-v1", "sha256:" + "0" * 64):
+            with db_session(self.db_path) as conn:
+                conn.execute("update enrollments set public_profile_revision=? where enrollment_id=?",
+                             (value, self.enrollment))
+            self.assertEqual(self.poll(public_profile_revision=self.approval["card_digest"])["error"],
+                             "authorization_pending")
+
+    def test_even_a_signed_receipt_and_matching_digest_require_the_enrollment_key_on_the_card(self):
+        other_key = Ed25519PrivateKey.generate().public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+        for changes in ({"keyid": "other"}, {"publicKeyPem": other_key.decode()}, {"publicKeyPem": "broken"},
+                        {"algorithm": "other"}, {"type": "unknown"}):
+            self.store_preview({**self.signature, **changes})
+            self.receipt()
+            self.assertEqual(self.poll()["error"], "authorization_pending")
+
+    def test_suspended_or_unverified_shop_and_prior_binding_do_not_activate(self):
+        self.receipt()
+        for status, verified in (("suspended", 1), ("active", 0)):
+            with db_session(self.db_path) as conn:
+                conn.execute("update merchant_accounts set status=?, email_verified=? where merchant_id=?",
+                             (status, verified, self.merchant_id))
+            self.assertEqual(self.poll()["error"], "authorization_pending")
+        with db_session(self.db_path) as conn:
+            conn.execute("update merchant_accounts set email_verified=1 where merchant_id=?", (self.merchant_id,))
+        self._create_legacy_binding()
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+        with db_session(self.db_path) as conn:
+            conn.execute("update runtime_bindings set status='revoked' where merchant_id=?", (self.merchant_id,))
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+
+    def set_owner(self, *, active=True, verified=True):
+        with db_session(self.db_path) as conn:
+            conn.execute("update merchant_accounts set status=?,email_verified=? where account_id=?",
+                         ("active" if active else "suspended", int(verified), self.approval["account_id"]))
+
+    def test_poll_rechecks_the_exact_authorized_owner_and_profile_without_a_second_receipt(self):
+        self.receipt()
+        grant = self.poll()["grant"]
+        (Path(self.directory.name) / (self.enrollment + ".json")).unlink()
+        for change in ({"active": False}, {"verified": False}):
+            self.set_owner(**change)
+            self.assertNotIn("grant", self.poll(expected_status=409))
+        self.set_owner()
+        with db_session(self.db_path) as conn:
+            original = self.approval["account_id"]
+            conn.execute("update merchant_accounts set account_id=? where account_id=?", (original + 500, original))
+        self.assertNotIn("grant", self.poll(expected_status=409))
+        with db_session(self.db_path) as conn:
+            conn.execute("update merchant_accounts set account_id=? where account_id=?", (original, original + 500))
+        self.assertEqual(self.poll()["grant"], grant)
+        with db_session(self.db_path) as conn:
+            conn.execute("update enrollments set public_profile_revision='changed' where enrollment_id=?",
+                         (self.enrollment,))
+        self.assertNotIn("grant", self.poll(expected_status=409))
+
+    def bind(self, approval, *, suspend_during=False, expected_status=200):
+        agent = approval["catalog_agent_id"]
+        path = f"/v1/agents/{agent}/runtime-bindings"
+        body = {"enrollment_id": self.enrollment, "grant": approval["grant"], "binding": {
+            "runtime_origin": self.origin, "a2a_endpoint": self.origin + "/a2a", "key_id": RUNTIME_ORIGIN,
+            "key_jwk": self.jwk, "generation": 1, "service_epoch": 7,
+        }}
+        signature = _jws(self.private_pem, RUNTIME_ORIGIN, {
+            "method": "POST", "path": path, "audience": "kiwi-catalog",
+            "body_digest": canonical_digest(body), "enrollment_id": self.enrollment,
+            "grant_hash": hashlib.sha256(approval["grant"].encode()).hexdigest(),
+            "catalog_agent_id": agent, "key_id": RUNTIME_ORIGIN, "key_thumbprint": self.thumbprint,
+            "runtime_origin": self.origin, "a2a_endpoint": self.origin + "/a2a", "generation": 1,
+            "service_epoch": 7, "authorization_epoch": approval["authorization_epoch"],
+            "exp": (datetime.now(UTC) + timedelta(seconds=30)).isoformat(),
+        })
+
+        def respond(url, payload, *, timeout):
+            self.assertEqual(url, self.origin + "/.well-known/kiwi-binding-challenge")
+            if suspend_during:
+                self.set_owner(active=False)
+            header = _b64url(json.dumps({"alg": "EdDSA", "kid": RUNTIME_ORIGIN}).encode())
+            fields = {**payload, "key_id": RUNTIME_ORIGIN, "purpose": "kiwi-binding-challenge",
+                      "nonce": "fixture-" + os.urandom(16).hex()}
+            signed = header + "." + _b64url(json.dumps(fields).encode())
+            response = {**payload, "key_id": RUNTIME_ORIGIN,
+                        "signature": signed + "." + _b64url(self.private_key.sign(signed.encode()))}
+            return FetchResult(url=url, status_code=200, body=json.dumps(response), fetched_at=time.time())
+
+        with mock.patch.object(ProfileFetcher, "post_json", side_effect=respond) as challenge:
+            status, result = _call(self.app, "POST", path, body, signature=signature)
+            self.assertEqual(status, expected_status, result)
+            self.assertEqual(challenge.call_count, int(suspend_during or expected_status == 200))
+        return result
+
+    def test_freeze_during_challenge_stops_commit_and_restore_reuses_the_same_approval(self):
+        self.receipt()
+        approval = self.poll()
+        self.bind(approval, suspend_during=True, expected_status=403)
+        self.bind(approval, expected_status=403)
+        with db_session(self.db_path) as conn:
+            self.assertIsNone(conn.execute("select 1 from runtime_bindings").fetchone())
+            self.assertEqual(conn.execute("select status from enrollments where enrollment_id=?",
+                                          (self.enrollment,)).fetchone()[0], "authorized")
+        self.set_owner()
+        self.assertEqual(self.bind(approval)["status"], "bound")
+
+    def test_first_card_is_the_approved_content_and_activation_rechecks_its_owner(self):
+        self.receipt()
+        approval = self.poll()
+        binding = self.bind(approval)
+        agent = approval["catalog_agent_id"]
+        base = {"agent_id": agent, "binding_id": binding["binding_id"], "expected_revision": 0}
+        fields = {**base, "generation": 1, "card_digest": self.approval["card_digest"]}
+
+        def create(card, expected):
+            publication = {**fields, "schema_version": "0.1.2", "wire_profile": "a2a-1.0", "agent_card": card}
+            status, result = _call(self.app, "POST", f"/v1/agents/{agent}/card-publications",
+                                   {"publication": publication}, signature=_jws(self.private_pem, RUNTIME_ORIGIN, fields))
+            self.assertEqual(status, expected, result)
+            return result
+
+        create({**self.preview, "name": "Unapproved name"}, 409)
+        self.set_owner(verified=False)
+        create(self.preview, 409)
+        self.set_owner()
+        version = create(self.preview, 200)["card_revision"]
+        self.assertEqual(version, 1)
+
+        def activate(expected):
+            data = {**base, "card_revision": version}
+            status, result = _call(self.app, "POST", f"/v1/agents/{agent}/publish",
+                                   data, signature=_jws(self.private_pem, RUNTIME_ORIGIN, data))
+            self.assertEqual(status, expected, result)
+
+        self.set_owner(active=False)
+        activate(409)
+        self.set_owner()
+        with db_session(self.db_path) as conn:
+            self.assertIsNone(conn.execute("select 1 from card_publications where catalog_agent_id=?", (agent,)).fetchone())
+            conn.execute("update agent_card_versions set canonical_bytes=? where catalog_agent_id=?",
+                         (json.dumps({**self.preview, "name": "Modified"}), agent))
+        activate(409)
+        with db_session(self.db_path) as conn:
+            conn.execute("update agent_card_versions set canonical_bytes=? where catalog_agent_id=?",
+                         (json.dumps(self.preview), agent))
+        activate(200)
+        with db_session(self.db_path) as conn:
+            self.assertEqual(conn.execute("select status from enrollments where enrollment_id=?",
+                                          (self.enrollment,)).fetchone()[0], "published")
+            self.assertEqual(conn.execute("select count(*) from audit_events where event='store_opening_approved'").fetchone()[0], 1)
+
+    def published_store(self):
+        self.receipt()
+        grant = self.poll()
+        agent = grant["catalog_agent_id"]
+        binding = self.bind(grant)["binding_id"]
+        fields = {"agent_id": agent, "binding_id": binding, "expected_revision": 0,
+                  "generation": 1, "card_digest": self.approval["card_digest"]}
+        publication = {**fields, "schema_version": "0.1.2", "wire_profile": "a2a-1.0",
+                       "agent_card": self.preview}
+        path = f"/v1/agents/{agent}"
+        status, response = _call(self.app, "POST", path + "/card-publications",
+                                 {"publication": publication}, signature=_jws(self.private_pem, RUNTIME_ORIGIN, fields))
+        self.assertEqual(status, 200, response)
+        activate = {"agent_id": agent, "binding_id": binding, "expected_revision": 0,
+                    "card_revision": response["card_revision"]}
+        status, response = _call(self.app, "POST", path + "/publish", activate,
+                                 signature=_jws(self.private_pem, RUNTIME_ORIGIN, activate))
+        self.assertEqual(status, 200, response)
+        # A normal store must still work after the one-shot opening receipt is gone.
+        (Path(self.directory.name) / (self.enrollment + ".json")).unlink()
+        with db_session(self.db_path) as conn:
+            conn.execute("update enrollments set grant_expires_at='2000-01-01' where enrollment_id=?",
+                         (self.enrollment,))
+        return agent, binding
+
+    def test_published_store_keeps_original_owner_across_account_changes_and_retries(self):
+        from kiwi_catalog.listings.contracts import validate_publish_payload
+        from tests.test_listings_binding_auth import _call_route
+
+        agent, binding = self.published_store()
+        original = self.approval["account_id"]
+
+        def request(method, path, body, idem, **extra):
+            fields = {"agent_id": agent, "binding_id": binding, "merchant_id": self.merchant_id,
+                      "method": method, "path": path, "audience": "kiwi-catalog", "key_id": RUNTIME_ORIGIN,
+                      "exp": (datetime.now(UTC) + timedelta(seconds=60)).isoformat(), **extra}
+            if idem:
+                fields["idempotency_key"] = idem
+            return _call_route(self.app, method, path, body, _jws(self.private_pem, RUNTIME_ORIGIN, fields),
+                               idem, query_string="limit=20" if method == "GET" else "")
+
+        def publish(ref):
+            body = {"owner_agent_id": agent, "merchant_id": self.merchant_id, "source_product_ref": ref,
+                    "listing_type": "product", "title": "Opening owner example", "category": "test-products",
+                    "regions": ["CN"], "attributes": {"size": "1"}}
+            return request("POST", "/v1/listings/publish", body, "store-owner-" + ref,
+                           listing_digest=canonical_digest(validate_publish_payload(body)))
+
+        def read():
+            query = {"limit": 20, "cursor": "", "freshness_state": ""}
+            return request("GET", f"/v1/agents/{agent}/listings", None, "", query_digest=canonical_digest(query))
+
+        status, first = publish("A")
+        self.assertEqual(status, 200, first)
+        listing = first["listing"]["listing_id"]
+
+        def withdraw():
+            return request("POST", f"/v1/listings/{listing}/withdraw", {}, "opening-withdraw",
+                           listing_id=listing, body_digest=canonical_digest({}))
+
+        def activate():
+            data = {"agent_id": agent, "binding_id": binding, "card_revision": 1, "expected_revision": 1}
+            return _call(self.app, "POST", f"/v1/agents/{agent}/publish", data,
+                         signature=_jws(self.private_pem, RUNTIME_ORIGIN, data))
+
+        def bound_account():
+            return request("GET", f"/v1/agents/{agent}/bound-account", None, "",
+                           catalog_agent_id=agent, runtime_origin=self.origin, service_epoch=7,
+                           body_digest=canonical_digest({}))
+
+        def heartbeat():
+            return request("POST", f"/v1/agent-catalog/agents/{agent}/heartbeat", {}, "")
+
+        def signal():
+            body = {"event": "saved", "listing_id": "", "digest": ""}
+            return request("POST", f"/v1/agents/{agent}/launch-signals", body, "", body_digest=canonical_digest(body))
+
+        self.assertEqual(read()[0], 200)
+        with db_session(self.db_path) as conn:
+            conn.execute("update merchant_accounts set account_id=? where account_id=?", (original + 500, original))
+        for name, op, code in [
+            ("read", read, 403), ("replay", lambda: publish("A"), 403),
+            ("new", lambda: publish("B"), 403), ("withdraw", withdraw, 403),
+            ("bound account", bound_account, 403), ("activate", activate, 403), ("heartbeat", heartbeat, 403), ("signal", signal, 403),
+        ]:
+            with self.subTest(operation=name):
+                status, body = op()
+                self.assertEqual(status, code)
+                self.assertNotIn(listing, json.dumps(body))
+        with db_session(self.db_path) as conn:
+            conn.execute("update merchant_accounts set account_id=? where account_id=?", (original, original + 500))
+            rows = conn.execute("select listing_id, publication_state from commerce_listings where merchant_id=?",
+                                (self.merchant_id,)).fetchall()
+            self.assertEqual([tuple(row) for row in rows], [(listing, "ACTIVE")])
+        for flags in ({"verified": False}, {"active": False}):
+            self.set_owner(**flags)
+            self.assertEqual(read()[0], 403)
+            self.assertEqual(publish("A")[0], 403)
+            self.assertEqual(withdraw()[0], 403)
+            self.assertEqual(activate()[0], 403)
+        self.set_owner()
+        self.assertEqual(read()[0], 200)
+        self.assertEqual(bound_account()[0], 200)
+        self.assertEqual(heartbeat()[0], 200)
+        self.assertEqual(signal()[0], 200)
+        self.assertTrue(publish("A")[1]["idempotent"])
+        self.assertEqual(activate()[0], 200)
+        self.assertEqual(withdraw()[0], 200)
+        self.assertEqual(publish("B")[0], 200)
+        with db_session(self.db_path) as conn:
+            conn.execute("update enrollments set status='canceled', authorization_epoch=authorization_epoch+1 "
+                         "where enrollment_id=?", (self.enrollment,))
+        self.assertEqual(read()[0], 403)
+        self.assertEqual(activate()[0], 403)
+        self.assertEqual(heartbeat()[0], 403)
+        self.assertEqual(signal()[0], 403)

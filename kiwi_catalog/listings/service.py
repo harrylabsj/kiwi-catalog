@@ -99,14 +99,30 @@ def _require_owner_active(
         )
 
 
-def _check_publication_target(existing: dict[str, Any] | None, intent: str | None, digest: str) -> None:
+PublicationIntent = str | dict[str, str] | None
+
+
+def _check_publication_target(existing: dict[str, Any] | None, intent: PublicationIntent, digest: str) -> None:
     """Check the row selected for upsert, including a reread after a uniqueness conflict."""
     from kiwi_catalog.listings.quarantine import QUARANTINE_HOLD
 
     hold = int(existing.get("governance_hold") or 0) if existing else 0
     if hold == 1:
         raise PermissionDenied("LISTINGS_GOVERNANCE_HOLD: administrator release is required")
+    if isinstance(intent, dict):
+        from kiwi_catalog.listings.quarantine import is_hidden_from_public
+        if (existing and intent.get("action") == "restore_withdrawn" and not hold
+                and existing["publication_state"] == WITHDRAWN and not is_hidden_from_public(existing)
+                and existing["listing_id"] == intent.get("listing_id")
+                and existing["listing_digest"] == intent.get("expected_digest")
+                and digest != existing["listing_digest"]):
+            return
+        raise PermissionDenied("LISTINGS_PUBLICATION_INTENT_MISMATCH: expected the original withdrawn revision")
     if intent is None:  # Legacy republish may explicitly reactivate a withdrawn listing.
+        return
+    # A saved, never-listed SKU cannot become an update or a restore if a
+    # second publisher creates the listing between discovery and this write.
+    if intent == "create_only" and existing is None:
         return
     if intent == "update_active" and (existing is None or (existing["publication_state"] == ACTIVE and hold == 0)):
         return
@@ -122,7 +138,7 @@ def publish_listing(
     canonical: dict[str, Any],
     *,
     actor: str,
-    publication_intent: str | None = None,
+    publication_intent: PublicationIntent = None,
 ) -> tuple[dict[str, Any], bool]:
     """upsert 一条 listing（行级幂等，见模块 docstring）。
 

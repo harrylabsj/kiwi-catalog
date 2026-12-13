@@ -178,6 +178,12 @@ def verify_runtime_request(
         now=current,
         window_seconds=clock_skew_seconds,
     )
+    # Use the server-side binding only. The consumed nonce starts the write
+    # transaction, so ownership is checked before any response or replay.
+    if str(binding["runtime_origin"]).endswith(".app.workbuddy.host"):
+        from kiwi_catalog.services.enrollments import verify_opening_binding_owner
+
+        verify_opening_binding_owner(conn, binding)
     return payload
 
 

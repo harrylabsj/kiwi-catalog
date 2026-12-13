@@ -86,6 +86,85 @@ def _stable_grant(enrollment_id: str, device_code_hash: str) -> str:
     return hmac.new(key, f"kiwi-catalog-enrollment-v1:{enrollment_id}:{device_code_hash}".encode(), hashlib.sha256).hexdigest()
 
 
+def _opening_grant(
+    seed: str, row: sqlite3.Row, account_id: int, merchant: str, agent: str, digest: str,
+) -> str:
+    """Keep the opaque grant shape while pinning the owner and the signed opening profile."""
+    from kiwi_catalog.a2a.enrollment_canonical import canonical_bytes
+
+    context = {
+        "purpose": "kiwi.catalog-opening-grant.v1", "account_id": account_id,
+        "merchant_id": merchant, "catalog_agent_id": agent, "card_digest": digest,
+        "profile": row["public_profile_revision"], "origin": row["runtime_origin"],
+        "endpoint": row["a2a_endpoint"], "key_id": row["key_id"], "key_thumbprint": row["key_thumbprint"],
+        "generation": row["generation"], "service_epoch": row["service_epoch"],
+        "authorization_epoch": row["authorization_epoch"],
+    }
+    return hmac.new(bytes.fromhex(seed), canonical_bytes(context), hashlib.sha256).hexdigest()
+
+
+def current_enrollment_grant(
+    conn: sqlite3.Connection, row: sqlite3.Row, *, card: Any = None,
+) -> str | None:
+    """Check the same owner again after asynchronous steps, without rereading an expired receipt."""
+    seed = _stable_grant(str(row["enrollment_id"]), str(row["device_code_hash"]))
+    stored = str(row["grant_hash"])
+    if hmac.compare_digest(_hash(seed), stored):
+        # Existing pairing grants predate the provisioner's scoped first-store grant.
+        return seed
+    from kiwi_catalog.a2a.enrollment_canonical import canonical_digest
+    if card is not None and (not isinstance(card, dict) or canonical_digest(card) != row["approved_card_digest"]):
+        return None
+    merchant = str(row["merchant_id"])
+    agent = str(row["catalog_agent_id"])
+    if not merchant or not agent:
+        return None
+    accounts = conn.execute(
+        "select m.account_id from merchant_accounts m join catalog_agents a on a.merchant_id=m.merchant_id "
+        "where m.merchant_id=? and m.status='active' and m.email_verified=1 "
+        "and a.catalog_agent_id=? and a.administrative_state='active'",
+        (merchant, agent),
+    )
+    for account in accounts:
+        grant = _opening_grant(seed, row, account["account_id"], merchant, agent, row["approved_card_digest"])
+        if hmac.compare_digest(_hash(grant), stored):
+            return grant
+    return None
+
+
+def verify_opening_binding_owner(conn: sqlite3.Connection, binding: sqlite3.Row) -> None:
+    """Keep the original owner attached to signed WorkBuddy operations after activation.
+
+    Only the WorkBuddy opening profile carries an application commitment. Old
+    numeric pairing profiles and bindings created outside enrollment retain
+    their original rules. The short-lived opening receipt is never read here.
+    """
+    from kiwi_catalog.core.errors import PermissionDenied
+
+    row = conn.execute(
+        "select * from enrollments where catalog_agent_id=? and binding_id=?",
+        (binding["catalog_agent_id"], binding["binding_id"]),
+    ).fetchone()
+    if row is None or not str(row["public_profile_revision"]).startswith("sha256:"):
+        return
+    unavailable = PermissionDenied("store authorization is no longer current")
+    if row["status"] not in {"bound", "published"}:
+        raise unavailable
+    if (any(row[key] != binding[key] for key in (
+            "merchant_id", "runtime_origin", "a2a_endpoint", "key_id", "key_thumbprint", "service_epoch",
+    )) or row["expected_binding_version"] != binding["binding_version"]
+            or not re.fullmatch(r"[a-f0-9]{64}", str(row["grant_hash"]))):
+        raise unavailable
+    try:
+        current = current_enrollment_grant(conn, row)
+    except (RuntimeError, ValidationError):
+        raise unavailable from None
+    if current is None:
+        if row["status"] == "bound":
+            raise ConflictError("enrollment authorization changed before first publication")
+        raise unavailable
+
+
 def _body_digest(body: dict[str, Any]) -> str:
     from kiwi_catalog.a2a.enrollment_canonical import canonical_digest
     return canonical_digest(body)
@@ -274,6 +353,12 @@ def authorize(conn: sqlite3.Connection, row: sqlite3.Row, account: dict[str, Any
         raise ConflictError("pairing code is required")
     if presented != "" and not hmac.compare_digest(presented, expected):
         raise ConflictError("user_code mismatch")
+    return _grant_verified_enrollment(conn, row, account, agent_id)
+
+
+def _grant_verified_enrollment(conn: sqlite3.Connection, row: sqlite3.Row, account: dict[str, Any],
+                               agent_id: str, *, automatic: bool = False) -> dict[str, Any]:
+    """Common commit after portal proof or a verified first-store provisioning receipt."""
     if (row["status"] == "authorized" and row["grant_expires_at"] > now_iso()
             and row["merchant_id"] == account["merchant_id"]):
         return {"ok": True, "status": "authorized", "enrollment_id": row["enrollment_id"], "catalog_agent_id": agent_id}
@@ -287,6 +372,8 @@ def authorize(conn: sqlite3.Connection, row: sqlite3.Row, account: dict[str, Any
     digest = canonical_digest(preview)
     now = now_iso()
     grant = _stable_grant(str(row["enrollment_id"]), str(row["device_code_hash"]))
+    if automatic:
+        grant = _opening_grant(grant, row, account["account_id"], account["merchant_id"], agent_id, digest)
     latest = conn.execute("select max(binding_version) from runtime_bindings where catalog_agent_id=?", (agent_id,)).fetchone()[0]
     expected_version = int(latest or 0) + 1
     grant_expires_at = (datetime.now(UTC).replace(microsecond=0) + timedelta(minutes=10)).isoformat()
@@ -323,14 +410,17 @@ def poll(conn: sqlite3.Connection, body: dict[str, Any], signature: str) -> dict
     _check_exp(signed)
     consume_request_nonce(conn, key_id=str(row["key_id"]), nonce=str(signed.get("nonce", "")), issued_at=str(signed.get("issued_at", "")))
     if row["status"] == "ready_for_authorization":
-        return {"error": "authorization_pending", "interval": 5}
+        from kiwi_catalog.services.store_opening import approve_if_verified
+        if not approve_if_verified(conn, row):
+            return {"error": "authorization_pending", "interval": 5}
+        row = conn.execute("select * from enrollments where enrollment_id=?", (row["enrollment_id"],)).fetchone()
     if row["status"] != "authorized":
         raise ConflictError(f"enrollment {row['status']}")
     if row["grant_expires_at"] <= now_iso():
         conn.execute("update enrollments set status='expired' where enrollment_id=?", (row["enrollment_id"],))
         raise ConflictError("enrollment grant expired")
-    grant = _stable_grant(str(row["enrollment_id"]), str(row["device_code_hash"]))
-    if not hmac.compare_digest(_hash(grant), str(row["grant_hash"])):
+    grant = current_enrollment_grant(conn, row)
+    if grant is None:
         raise ConflictError("enrollment grant state is invalid")
     return {"enrollment_id": row["enrollment_id"], "grant": grant,
             "catalog_agent_id": row["catalog_agent_id"], "merchant_id": row["merchant_id"],
