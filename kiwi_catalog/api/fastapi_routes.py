@@ -83,6 +83,7 @@ from kiwi_catalog.api.route_table import (
     _v1_create_merchant_publication,
     _v1_create_device_enrollment,
     _v1_device_enrollment_token,
+    _v1_device_opening_status,
     _v1_decide_connector_identity_request,
     _v1_exchange_connector_identity,
     _v1_follow_merchant,
@@ -1152,6 +1153,14 @@ def register_fastapi_routes(app: Any, db_path: str | Path) -> None:
         body.pop("_client_ip", None)
         body["_client_ip"] = resolve_asgi_client_ip(request.scope)
         return _v1_create_device_enrollment(db_path, api_auth.payload_with_auth(body, "", "", request.headers.get(BINDING_JWS_HEADER_NAME, "")))
+
+    @app.post("/v1/enrollments/device/opening-status")
+    def v1_device_opening_status(request: _FastAPIRequest, payload: dict[str, Any]) -> dict[str, Any]:
+        body = dict(payload or {})
+        body["_client_ip"] = resolve_asgi_client_ip(request.scope)
+        return _v1_device_opening_status(db_path, api_auth.payload_with_auth(
+            body, "", "", request.headers.get(BINDING_JWS_HEADER_NAME, ""),
+        ))
 
     @app.post("/v1/enrollments/device/token")
     def v1_device_enrollment_token(request: _FastAPIRequest, payload: dict[str, Any]) -> dict[str, Any]:

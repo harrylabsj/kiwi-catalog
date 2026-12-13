@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -73,6 +74,7 @@ class StoreOpeningTests(EnrollmentFixture):
             "runtime_origin": self.origin, "key_thumbprint": self.thumbprint,
             "generation": 1, "service_epoch": 7, "card_digest": self.approval["card_digest"],
         })
+        self.revision = revision
         with db_session(self.db_path) as conn:
             conn.execute(
                 "update enrollments set merchant_id='',catalog_agent_id='',runtime_origin=?,a2a_endpoint=?,"
@@ -110,6 +112,62 @@ class StoreOpeningTests(EnrollmentFixture):
 
     def cancel(self, changed=True):
         self.assertEqual(cancel_opening(self.db_path, self.enrollment), {"status": "canceled", "changed": changed})
+
+    def check_opening(self, expected="pending", *, status=200, **overrides):
+        path = "/v1/enrollments/device/opening-status"
+        fields = {"method": "POST", "path": path, "audience": "kiwi-catalog",
+                  "key_id": RUNTIME_ORIGIN, "key_thumbprint": self.thumbprint,
+                  "enrollment_id": self.enrollment, "device_code_hash": self.digest,
+                  "public_profile_revision": self.revision,
+                  "exp": (datetime.now(UTC) + timedelta(seconds=30)).isoformat(), **overrides}
+        signature = _jws(self.private_pem, RUNTIME_ORIGIN, fields)
+        body = {"enrollment_id": self.enrollment}
+        actual, data = _call(self.app, "POST", path, body, signature=signature)
+        self.assertEqual(actual, status, data)
+        if status == 200:
+            claims = json.loads(base64.urlsafe_b64decode(signature.split(".")[1] + "=="))
+            self.assertEqual(data, {"opening_status": expected, "request_nonce": claims["nonce"]})
+        return path, body, signature
+
+    def test_opening_status_never_exchanges_device_or_releases_a_grant(self):
+        self.receipt()
+        path, body, signature = self.check_opening()
+        self.assertEqual(_call(self.app, "POST", path, body, signature=signature)[0], 403)
+        with db_session(self.db_path) as conn:
+            row = conn.execute("select status, grant_hash from enrollments where enrollment_id=?",
+                               (self.enrollment,)).fetchone()
+            self.assertEqual(tuple(row), ("ready_for_authorization", ""))
+            self.assertIsNone(conn.execute("select 1 from audit_events where event='store_opening_approved'").fetchone())
+        grant = self.poll()
+        self.check_opening()
+        self.set_owner(active=False)
+        self.check_opening("unverified")
+        self.set_owner()
+        self.bind(grant)
+        self.check_opening()
+        self.notice()
+        self.cancel()
+        for item in Path(self.directory.name).glob("*.json"):
+            item.unlink()
+        self.check_opening("canceled")
+        self.check_opening("canceled")
+
+    def test_opening_status_is_not_a_generic_cancellation_or_publication_claim(self):
+        self.published_store()
+        self.check_opening("unverified")
+        with db_session(self.db_path) as conn:
+            conn.execute("update enrollments set status='canceled' where enrollment_id=?", (self.enrollment,))
+        self.check_opening("unverified")
+
+    def test_opening_status_requires_the_original_device_application_and_request(self):
+        self.receipt()
+        self.notice()
+        self.cancel()
+        self.check_opening("canceled")
+        for key, value in [("path", "/v1/enrollments/device/token"), ("enrollment_id", "another"),
+                           ("device_code_hash", "0" * 64), ("public_profile_revision", "sha256:" + "1" * 64)]:
+            with self.subTest(field=key):
+                self.check_opening(status=403, **{key: value})
 
     def test_cancel_before_poll_persists_without_notice_or_receipt(self):
         self.notice()

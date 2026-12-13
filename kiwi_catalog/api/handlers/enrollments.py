@@ -55,3 +55,18 @@ def device_token(db_path: str | Path, payload: dict[str, Any]) -> dict[str, Any]
         enforce_rate_limit(backend, key=f"enrollment-poll:{device_hash}",
                            limit=120, window_seconds=900, description="device enrollment polling")
         return service.poll(conn, body, signature)
+
+
+def opening_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, str]:
+    """Only check the original device's application. Never call the token exchange."""
+    from kiwi_catalog.core.errors import ValidationError
+
+    body = {k: v for k, v in payload.items() if not k.startswith("_")}
+    enrollment_id = body.get("enrollment_id")
+    if set(body) != {"enrollment_id"} or not isinstance(enrollment_id, str) or not 0 < len(enrollment_id) <= 120:
+        raise ValidationError("invalid opening status request")
+    with db_session(db_path) as conn:
+        backend = SQLiteRateLimitBackend(conn, table="merchant_application_limits", key_column="actor_key")
+        enforce_rate_limit(backend, key=f"opening-status:{enrollment_id}", limit=120,
+                           window_seconds=900, description="opening status lookup")
+        return service.opening_status(conn, enrollment_id, str(payload.get("_binding_jws") or ""))
