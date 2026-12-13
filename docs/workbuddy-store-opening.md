@@ -92,3 +92,21 @@ python -m pytest -q tests/test_store_opening.py tests/test_enrollment_pairing.py
 - 有效应答只有 `request_nonce` 和 `opening_status`。原设备须核对本次随机数。拒绝不匹配的实例、版本、密钥或重放。读不到、响应不完整、旧目录不支持或网络中断均按待核实处理。
 - `pending` 表示原请求尚在有效授权窗口，或自动授权及原账号仍有效并在等待首次公开。它不授予权限。只有原申请的取消状态和独立签发方的撤销审计一致时才返回 `canceled`。普通治理暂停、已公开、授权失效等均返回 `unverified`。营业、名片公开和商品上架仍分别核对各自的原始回执。
 - 先更新 Catalog，再更新原应用和桌面端。查询失败时不降级调用授权轮询。正式平台的应用归属证明及签发方投递流程仍须独立验收。
+
+## 先查原店，再决定是否开店
+
+`GET /v1/accounts/me/service-status` 使用当前商家连接器的授权身份，调用方不传商家编号。响应中的 `catalog_store_state` 仅表示该身份在 Catalog 能查到的记录。不要用商品数、当前任务下的应用数或 `onboarding.status` 单独判断是否可以新开店。
+
+| 状态 | 处理 |
+| --- | --- |
+| `recoverable` | 仅有一条未撤销绑定，且当前有效。账号、接入记录、原服务和已发布名片一致。用返回的线索核对原店，禁止另开 |
+| `multiple` | 有多条未撤销绑定。请本人选择原店，不能按新旧自动猜测 |
+| `pending` | 原申请正在等待确认或绑定，查回原申请 |
+| `intent_only` | 只有开店进度记录，先核实原任务 |
+| `history` | 有历史记录但不足以找回，包括仅有已撤销绑定或已下架商品的情况。保留原数据，核实原店 |
+| `unverified` | 归属或账号未核实。暂停办理 |
+| `no_catalog_record` | 当前目录没有记录。仍须由可信宿主确认当前 WorkBuddy 账号的完整店铺清单为空、控制原应用，并取得所需的本人授权 |
+
+只有 `recoverable` 才返回找回所需的 `card.origin`、`agent_id`、`binding_ref` 和 `card_revision`。其中 `binding_ref` 是与 Kiwi 对齐的原绑定摘要，不能用于授权。客户端须先比对本机保留的绑定和名片版本，再让原实例签名响应本次随机挑战。任一项改变都应重新核对。
+
+先更新 Catalog，再更新商家网关、桌面端和可信宿主。旧接口缺少新字段时不得推断目录为空。宿主如已接入目录核对，应在准备和提交前重查同一账号。账号不一致、证据丢失、出现原店或在途申请时，停止提交。跨仓隔离验证使用 Kiwi 的 `node scripts/verify-store-journey.mjs --inline-receipt --recovery-proof --installed-runtime --restart --lost-deployment`。平台分配、授权与部署均为模拟，不能替代真实托管验收。
