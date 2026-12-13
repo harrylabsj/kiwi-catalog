@@ -22,6 +22,7 @@ from kiwi_catalog.agent_catalog.freshness import effective_freshness_state
 from kiwi_catalog.core.errors import AuthError, NotFoundError, PermissionDenied
 from kiwi_catalog.db.session import db_session, now_iso
 from kiwi_catalog.services import connector_identity as identity_service
+from kiwi_catalog.services.enrollments import is_workbuddy_opening
 from kiwi_catalog.services.listing_entitlements import capacity
 from kiwi_catalog.services import merchant_launch
 
@@ -135,7 +136,7 @@ def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, An
             ).fetchone()
         enrollment = conn.execute(
             "select enrollment_id,status,expires_at,catalog_agent_id,binding_id,expected_binding_version,"
-            "key_thumbprint,service_epoch,key_id,runtime_origin,a2a_endpoint from enrollments "
+            "key_thumbprint,service_epoch,key_id,runtime_origin,a2a_endpoint,public_profile_revision from enrollments "
             "where merchant_id=? order by created_at desc,enrollment_id desc limit 1",
             (merchant_id,),
         ).fetchone()
@@ -173,7 +174,8 @@ def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, An
             }
 
         enrollment_status = _onboarding_status(enrollment, publication)
-        awaiting = enrollment is not None and enrollment_status == "awaiting_merchant_confirmation"
+        awaiting = (enrollment is not None and enrollment_status == "awaiting_merchant_confirmation"
+                    and not is_workbuddy_opening(enrollment))
         published = publication is not None and str(publication["publication_state"]) == "ACTIVE"
         # Only a unique, account-owned active store can be selected for recovery.
         # This public identifier is a lookup hint, never an authorization grant.

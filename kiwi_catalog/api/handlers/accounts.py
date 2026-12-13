@@ -896,6 +896,8 @@ def enrollment_detail(db_path: str | Path, enrollment_id: str, payload: dict[str
             raise NotFoundError("enrollment not found")
         result["merchant_name"] = account.get("merchant_name", "")
         if row is not None:
+            if row["status"] == "ready_for_authorization":
+                service.require_portal_enrollment(row)
             challenge = service.owner_challenge(conn, row, account, _session_token(payload))
             if challenge:
                 result["owner_challenge"] = challenge
@@ -990,6 +992,7 @@ def authorize_enrollment(
                 or (row["merchant_id"] and row["merchant_id"] != account["merchant_id"])):
             from kiwi_catalog.core.errors import ConflictError
             raise ConflictError("enrollment is not available for authorization")
+        service.require_portal_enrollment(row)
         _refuse_binding_takeover(conn, account, row)
         agent = ensure_my_catalog_agent(conn, account, base_url=allowed)
         if "handoff" in payload and not isinstance(payload["handoff"], dict):

@@ -271,6 +271,43 @@ class StoreOpeningTests(EnrollmentFixture):
             self.assertIsNotNone(conn.execute("select 1 from card_publications where catalog_agent_id=?", (agent,)).fetchone())
             self.assertIsNone(conn.execute("select 1 from audit_events where event='store_opening_canceled'").fetchone())
 
+    def test_new_store_waits_for_issuer_and_never_switches_to_portal_pairing(self):
+        path = f"/v1/accounts/enrollments/{self.enrollment}"
+        self.assertEqual(self.client.get(path).status_code, 409)
+        with db_session(self.db_path) as conn:
+            code = conn.execute("select user_code from enrollments where enrollment_id=?", (self.enrollment,)).fetchone()[0]
+            agents = conn.execute("select count(*) from catalog_agents").fetchone()[0]
+        for payload in ({"user_code": code}, {"handoff": {}}, {}):
+            response = self.client.post(path + "/authorize", json=payload, headers={"origin": "https://catalog.test"})
+            self.assertEqual(response.status_code, 409)
+        with db_session(self.db_path) as conn:
+            row = conn.execute("select status,merchant_id,grant_hash from enrollments where enrollment_id=?",
+                               (self.enrollment,)).fetchone()
+            self.assertEqual(tuple(row), ("ready_for_authorization", "", ""))
+            self.assertEqual(conn.execute("select count(*) from catalog_agents").fetchone()[0], agents)
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+        self.receipt()
+        grant = self.poll()
+        self.assertEqual(grant["merchant_id"], self.merchant_id)
+        self.assertEqual(grant["grant"], self.poll()["grant"])
+
+    def test_pending_workbuddy_status_keeps_the_original_request_without_a_pairing_url(self):
+        from kiwi_catalog.services.connector_identity import issue_merchant_token
+        from tests.test_service_status import _call as read_status
+
+        with db_session(self.db_path) as conn:
+            conn.execute("update enrollments set merchant_id=? where enrollment_id=?", (self.merchant_id, self.enrollment))
+            token = issue_merchant_token(
+                conn, account_id=self.approval["account_id"], merchant_id=self.merchant_id, scope="catalog:read",
+                now=datetime.now(UTC).replace(microsecond=0).isoformat(),
+            )["access_token"]
+        status, reply = read_status(self.app, "Bearer " + token)
+        self.assertEqual(status, 200)
+        self.assertEqual(reply["catalog_store_state"], "pending")
+        self.assertEqual(reply["onboarding"]["authorization_url"], "")
+        self.assertEqual(reply["onboarding"]["expires_at"], "")
+        self.assertNotIn(self.enrollment, json.dumps(reply))
+
     def test_verified_approval_is_scoped_and_idempotent(self):
         self.assertEqual(self.poll()["error"], "authorization_pending")
         self.receipt()
