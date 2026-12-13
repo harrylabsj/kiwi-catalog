@@ -240,6 +240,18 @@ def create_device(conn: sqlite3.Connection, body: dict[str, Any], signature: str
             "verification_uri": "/portal/connect/" + enrollment_id, "expires_at": expires, "interval": 5}
 
 
+def is_workbuddy_opening(row: sqlite3.Row) -> bool:
+    """Recognize the reserved WorkBuddy application revision, never grant authority from it."""
+    return (re.fullmatch(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.app\.workbuddy\.host",
+                         str(row["runtime_origin"])) is not None
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", str(row["public_profile_revision"])) is not None)
+
+
+def require_portal_enrollment(row: sqlite3.Row) -> None:
+    if is_workbuddy_opening(row):
+        raise ConflictError("continue the original WorkBuddy opening request")
+
+
 def public_enrollment(conn: sqlite3.Connection, enrollment_id: str) -> dict[str, Any]:
     row = conn.execute("select * from enrollments where enrollment_id=?", (enrollment_id,)).fetchone()
     if row is None:
@@ -345,6 +357,7 @@ def authorize(conn: sqlite3.Connection, row: sqlite3.Row, account: dict[str, Any
     # - 提供之后必须匹配（恒定时间比较；错码一律拒，失败不改任何状态）；
     # - 是否允许缺省由 ``pairing_required()`` 决定：门户先行阶段默认兼容旧授权
     #   页，后端收紧后缺码即拒。两段都在服务端执行，前端按钮只是 UX。
+    require_portal_enrollment(row)
     presented = user_code.strip().upper()
     if len(presented) > 64:
         raise ValidationError("user_code is malformed")

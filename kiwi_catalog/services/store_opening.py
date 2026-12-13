@@ -67,8 +67,9 @@ def _matches_application(enrollment: sqlite3.Row, proof: dict[str, Any]) -> bool
     Correlation is not ownership: the provisioner must verify account and
     deployment control before signing. Never infer app_id from the hostname.
     """
-    if not re.fullmatch(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.app\.workbuddy\.host",
-                        enrollment["runtime_origin"]):
+    from kiwi_catalog.services.enrollments import is_workbuddy_opening
+
+    if not is_workbuddy_opening(enrollment):
         return False
     expected = canonical_digest({
         "purpose": "kiwi.workbuddy-opening-profile.v1",
