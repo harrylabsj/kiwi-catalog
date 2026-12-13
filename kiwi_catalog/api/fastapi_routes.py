@@ -1136,6 +1136,22 @@ def register_fastapi_routes(app: Any, db_path: str | Path) -> None:
     ) -> dict[str, Any]:
         return accounts_handlers.create_agent(db_path, _account_payload(request, payload), {})
 
+    @app.post("/v1/accounts/store-openings")
+    def v1_opening_create(request: _FastAPIRequest, payload: dict[str, Any]) -> _JSONResponse:
+        return _account_response(accounts_handlers.store_opening(db_path, _account_payload(request, payload), "create"))
+
+    @app.get("/v1/accounts/store-openings/{opening_id}")
+    def v1_opening_read(request: _FastAPIRequest, opening_id: str) -> _JSONResponse:
+        return _account_response(accounts_handlers.store_opening(db_path, _account_payload(request, {}), "read", opening_id))
+
+    @app.post("/v1/accounts/store-openings/{opening_id}/confirm")
+    def v1_opening_confirm(request: _FastAPIRequest, opening_id: str, payload: dict[str, Any]) -> _JSONResponse:
+        return _account_response(accounts_handlers.store_opening(db_path, _account_payload(request, payload), "confirm", opening_id))
+
+    @app.post("/v1/accounts/store-openings/{opening_id}/cancel")
+    def v1_opening_cancel(request: _FastAPIRequest, opening_id: str, payload: dict[str, Any]) -> _JSONResponse:
+        return _account_response(accounts_handlers.store_opening(db_path, _account_payload(request, payload), "cancel", opening_id))
+
     @app.get("/v1/accounts/enrollments/{enrollment_id}")
     def v1_account_enrollment(request: _FastAPIRequest, enrollment_id: str) -> dict[str, Any]:
         return accounts_handlers.enrollment_detail(db_path, enrollment_id, _account_payload(request, {}))

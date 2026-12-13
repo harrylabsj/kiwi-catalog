@@ -49,7 +49,33 @@ LAUNCH_SCHEMA = [
     )""",
 ]
 
+OPENING_SCHEMA = [
+    """create table if not exists opening_intents (
+        opening_id text primary key, merchant_id text not null, account_id integer not null,
+        request_id text not null, intent_json text not null, intent_digest text not null,
+        created_at integer not null, canceled_at integer, unique(account_id, request_id)
+    )""",
+    """create unique index if not exists opening_one_per_merchant
+        on opening_intents(merchant_id) where canceled_at is null""",
+    """create table if not exists opening_consents (
+        opening_id text primary key references opening_intents(opening_id),
+        intent_digest text not null, confirmed_at integer not null, expires_at integer not null
+    )""",
+    """create table if not exists deployment_evidence (
+        opening_id text primary key references opening_consents(opening_id),
+        enrollment_id text not null unique, deployment_id text not null unique,
+        evidence_digest text not null unique, approval_json text not null,
+        signature text not null, consumed_at integer
+    )""",
+    """create table if not exists opening_audit (
+        opening_id text not null references opening_intents(opening_id),
+        event text not null, occurred_at integer not null, digest text not null,
+        primary key(opening_id, event)
+    )""",
+]
+
 SCHEMA = [
+    *OPENING_SCHEMA,
     *LAUNCH_SCHEMA,
     """
 create table if not exists catalog_agents (

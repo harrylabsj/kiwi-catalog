@@ -61,12 +61,13 @@ class StoreOpeningTests(EnrollmentFixture):
 
         self.store_preview(self.signature)
 
-    def store_preview(self, signature):
+    def store_preview(self, signature, **extra):
         preview = {"name": "Security Merchant A", "description": "public", "skills": [],
                    "url": self.origin, "version": "1.0.0",
                    "supportedInterfaces": [{"url": self.origin + "/a2a", "protocolBinding": "JSONRPC",
                                             "protocolVersion": "1.0"}],
                    "securitySchemes": {"kiwi-signature": signature}}
+        preview.update(extra)
         self.preview = preview
         self.approval["card_digest"] = canonical_digest(preview)
         revision = canonical_digest({
@@ -494,8 +495,9 @@ class StoreOpeningTests(EnrollmentFixture):
                                           (self.enrollment,)).fetchone()[0], "published")
             self.assertEqual(conn.execute("select count(*) from audit_events where event='store_opening_approved'").fetchone()[0], 1)
 
-    def staged_store(self):
-        self.receipt()
+    def staged_store(self, *, managed=False):
+        if not managed:
+            self.receipt()
         grant = self.poll()
         agent = grant["catalog_agent_id"]
         binding = self.bind(grant)["binding_id"]
@@ -657,3 +659,339 @@ class StoreOpeningTests(EnrollmentFixture):
         self.assertEqual(activate()[0], 403)
         self.assertEqual(heartbeat()[0], 403)
         self.assertEqual(signal()[0], 403)
+
+    center = "/v1/accounts/store-openings"
+
+    def opening_request(self):
+        return {"request_id": "test-request-00001",
+                "profile": {"name": self.preview["name"], "organization": "Test Merchant",
+                            "version": self.preview["version"], "description": self.preview["description"]},
+                "batch": {"digest": "sha256:" + "b" * 64, "rows": 2}}
+
+    def owner_post(self, path, body, status=200):
+        response = self.client.post(self.center + path, headers={"origin": "https://catalog.test"}, json=body)
+        self.assertEqual(response.status_code, status, response.text[:300])
+        return response.json()
+
+    def start_opening(self, confirm=True):
+        view = self.owner_post("", self.opening_request())
+        self.opening = "/" + view["opening_id"]
+        self.confirmation = {"intent_digest": view["intent_digest"]}
+        if confirm:
+            return self.owner_post(self.opening + "/confirm", self.confirmation)
+        return view
+
+    def test_opening_resumes_exact_request_and_prevents_parallel_shop(self):
+        first = self.start_opening(False)
+        self.assertEqual(first["status"], "awaiting_consent")
+        self.assertEqual(self.owner_post("", self.opening_request()), first)
+        self.assertEqual(self.client.get(self.center + "/current").json(), first)
+        self.owner_post("", {**self.opening_request(), "batch": None}, 400)
+        self.owner_post("", {**self.opening_request(), "request_id": "test-request-00002"}, 409)
+        self.owner_post("", {**self.opening_request(), "batch": {**first["batch"], "rows": 4}}, 409)
+        self.owner_post(self.opening + "/confirm", {"intent_digest": "other"}, 409)
+        confirmed = self.owner_post(self.opening + "/confirm", self.confirmation)
+        self.assertEqual(confirmed["status"], "awaiting_deployment")
+        self.assertEqual(self.owner_post(self.opening + "/confirm", self.confirmation), confirmed)
+        self.assertEqual(self.owner_post("", self.opening_request()), confirmed)
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+        for _ in range(2):
+            self.assertEqual(self.owner_post(self.opening + "/cancel", self.confirmation)["status"], "canceled")
+        self.owner_post(self.opening + "/confirm", self.confirmation, 409)
+        self.assertEqual(self.owner_post("", self.opening_request())["status"], "canceled")
+        with db_session(self.db_path) as conn:
+            self.assertEqual(conn.execute("select count(*) from opening_audit").fetchone()[0], 3)
+
+    def prepare_worker(self, *, confirm=True):
+        self.store_preview(self.signature, provider={"organization": "Test Merchant"},
+                           capabilities={"extendedAgentCard": True, "extensions": [
+                               {"uri": self.origin + "/a2a/extensions/negotiation/1.0", "required": False}]},
+                           defaultInputModes=["text"], defaultOutputModes=["text"],
+                           security=[{"scheme": "kiwi-signature"}])
+        view = self.start_opening(confirm)
+        self.host = Ed25519PrivateKey.generate()
+        artifact = "sha256:" + "d" * 64
+        os.environ["KIWI_CATALOG_OPENING_ARTIFACT_DIGEST"] = artifact
+        os.environ["KIWI_CATALOG_OPENING_HOST_PUBLIC_KEY_HEX"] = self.host.public_key().public_bytes(
+            Encoding.Raw, PublicFormat.Raw).hex()
+        now = int(time.time())
+        self.evidence = {k: v for k, v in self.approval.items() if k != "actions"}
+        self.evidence.update({"purpose": "kiwi.workbuddy-deployment.v1", "opening_id": view["opening_id"],
+                              "intent_digest": view["intent_digest"], "deployment_id": "isolated-deployment",
+                              "inventory_scope": "account", "inventory_complete": True, "prior_stores": 0,
+                              "control_verified": True, "installed": True, "artifact_digest": artifact,
+                              "running_digest": artifact, "issued_at": now, "expires_at": now + 180})
+
+    def issue(self, host=None, sign=None, **updates):
+        from kiwi_catalog.services.opening_issuer import issue
+
+        document = {**self.evidence, **updates}
+        signature = (host or self.host).sign(canonical_bytes(document)).hex()
+        return issue(self.db_path, document, signature, sign=sign or self.signer.sign)
+
+    def opening_status(self):
+        response = self.client.get(self.center + self.opening)
+        self.assertEqual(response.status_code, 200)
+        for private in ("grant", "signature", "enrollment_id", "app_id", "deployment_id", "runtime_origin"):
+            self.assertNotIn(private, response.json())
+        return response.json()["status"]
+
+    def test_center_verifies_issues_consumes_and_publishes_without_receipt_files(self):
+        self.prepare_worker()
+        self.assertEqual(self.issue(), "issued")
+        self.assertEqual(self.issue(sign=mock.Mock(side_effect=AssertionError)), "issued")
+        self.assertEqual(self.opening_status(), "issued")
+        with self.assertRaises(ConflictError):
+            self.issue(deployment_id="other")
+        agent, _, activate = self.staged_store(managed=True)
+        self.assertEqual(self.issue(), "consumed")
+        self.assertEqual(self.opening_status(), "bound")
+        status, _ = _call(self.app, "POST", f"/v1/agents/{agent}/publish", activate,
+                          signature=_jws(self.private_pem, RUNTIME_ORIGIN, activate))
+        self.assertEqual(status, 200)
+        self.assertEqual(self.opening_status(), "published")
+        self.owner_post(self.opening + "/cancel", self.confirmation, 409)
+        with db_session(self.db_path) as conn:
+            self.assertEqual([r[0] for r in conn.execute("select event from opening_audit order by rowid")],
+                             ["created", "confirmed", "verified", "issued", "consumed"])
+            self.assertEqual(conn.execute("select count(*) from card_publications").fetchone()[0], 1)
+            self.assertEqual(conn.execute("select count(*) from commerce_listings").fetchone()[0], 0)
+
+    def test_center_rejects_untrusted_evidence_and_wrong_runtime(self):
+        self.prepare_worker()
+        with self.assertRaises(ValidationError):
+            self.issue(host=self.signer)
+        with self.assertRaises(ValidationError):
+            self.issue(sign=self.host.sign)
+        for changes in ({"app_id": "other"}, {"intent_digest": "other"}, {"account_id": 999999},
+                        {"merchant_id": "other"}, {"running_digest": "sha256:" + "f" * 64},
+                        {"prior_stores": 1}, {"prior_stores": False}, {"inventory_complete": False},
+                        {"inventory_scope": "device"}, {"installed": False}, {"control_verified": False},
+                        {"generation": True}, {"key_thumbprint": "other"}, {"audience": "https://other.test"},
+                        {"expires_at": self.evidence["issued_at"] + 301}, {"expires_at": int(time.time())},
+                        {"actions": ["excel:publish"]}):
+            with self.subTest(changes=changes), self.assertRaises(ValidationError):
+                self.issue(**changes)
+        self.receipt()
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+        with db_session(self.db_path) as conn:
+            self.assertFalse(conn.execute("select 1 from deployment_evidence").fetchone())
+        self.assertEqual(self.issue(), "issued")
+        with db_session(self.db_path) as conn:
+            conn.execute("update deployment_evidence set evidence_digest='changed'")
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+
+    def test_center_cannot_approve_a_different_public_profile_even_with_host_signature(self):
+        self.prepare_worker()
+        self.store_preview(self.signature, **{**self.preview, "description": "unapproved"})
+        with self.assertRaises(ValidationError):
+            self.issue(card_digest=self.approval["card_digest"])
+
+    def test_center_requires_active_owner_and_confirmation_and_rechecks_history(self):
+        self.prepare_worker(confirm=False)
+        with self.assertRaises(ConflictError):
+            self.issue()
+        self.owner_post(self.opening + "/confirm", self.confirmation)
+        self.set_owner(active=False)
+        with self.assertRaises(ConflictError):
+            self.issue()
+        self.set_owner()
+        self._create_legacy_binding()
+        with self.assertRaises(ConflictError):
+            self.issue()
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+
+    def test_center_cancel_before_poll_prevents_consumption_after_restart(self):
+        self.prepare_worker()
+        self.issue()
+        self.owner_post(self.opening + "/cancel", self.confirmation)
+        self.assertEqual(self.opening_status(), "canceled")
+        self.receipt()
+        self.poll(409)
+        self.check_opening("canceled")
+        with self.assertRaises(ConflictError):
+            self.issue()
+
+    def test_center_cancel_after_bind_stops_publication(self):
+        self.prepare_worker()
+        self.issue()
+        agent, binding, activate = self.staged_store(managed=True)
+        self.owner_post(self.opening + "/cancel", self.confirmation)
+        status, _ = _call(self.app, "POST", f"/v1/agents/{agent}/publish", activate,
+                          signature=_jws(self.private_pem, RUNTIME_ORIGIN, activate))
+        self.assertIn(status, (403, 409))
+        with db_session(self.db_path) as conn:
+            self.assertEqual(conn.execute("select status from runtime_bindings where binding_id=?",
+                                          (binding,)).fetchone()[0], "revoked")
+
+    def test_center_cookie_origin_and_other_owner_on_both_transports(self):
+        from kiwi_catalog.api.app import create_catalog_app
+        from kiwi_catalog.services.accounts import create_session
+        from tests.test_cloud_binding import _call_full
+
+        self.start_opening(False)
+        with db_session(self.db_path) as conn:
+            now = datetime.now(UTC).isoformat()
+            other = conn.execute(
+                "insert into merchant_accounts(email,password_hash,merchant_name,merchant_id,status,"
+                "email_verified,created_at,updated_at) values(?,?,?,?, 'active',1,?,?)",
+                ("second@example.test", "unused", "other", self.merchant_id, now, now),
+            ).lastrowid
+            token = create_session(conn, other)
+        with mock.patch("kiwi_catalog.api.app.FastAPI", None):
+            fallback = create_catalog_app(self.db_path)
+        path = self.center + self.opening
+        owner = (b"cookie", ("kiwi_session=" + self.client.cookies["kiwi_session"]).encode())
+        alt = (b"cookie", ("kiwi_session=" + token).encode())
+        origin = (b"origin", b"https://catalog.test")
+        for app in (self.app, fallback):
+            for headers, status in [([alt, origin], 404), ([owner], 403), ([owner, (b"origin", b"https://other.test")], 403)]:
+                self.assertEqual(_call_full(app, "POST", path + "/confirm", self.confirmation,
+                                            extra_headers=headers)[0], status)
+            self.assertEqual(_call_full(app, "GET", path, extra_headers=[alt])[0], 404)
+            self.assertEqual(_call_full(app, "GET", path, extra_headers=[owner])[0], 200)
+            self.assertIn(_call_full(app, "POST", path + "/confirm",
+                                     {**self.confirmation, "_cookie": owner[1].decode()},
+                                     extra_headers=[origin])[0], (400, 401, 403))
+        self.assertEqual(self.opening_status(), "awaiting_consent")
+        self.assertEqual(_call_full(fallback, "POST", path + "/confirm", self.confirmation,
+                                    extra_headers=[owner, origin])[0], 200)
+
+    def test_center_concurrent_create_and_issue_have_one_durable_result(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: self.owner_post("", self.opening_request()), range(4)))
+        self.assertEqual(len({item["opening_id"] for item in results}), 1)
+        self.prepare_worker()
+        signer = mock.Mock(wraps=self.signer.sign)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(list(pool.map(lambda _: self.issue(sign=signer), range(4))), ["issued"] * 4)
+        signer.assert_called_once()
+        with db_session(self.db_path) as conn:
+            self.assertEqual(conn.execute("select count(*) from opening_intents").fetchone()[0], 1)
+            self.assertEqual(conn.execute("select count(*) from deployment_evidence").fetchone()[0], 1)
+
+    def test_center_expired_consent_or_approval_never_renews_on_retry(self):
+        self.prepare_worker()
+        self.issue()
+        with mock.patch("time.time", return_value=self.evidence["expires_at"] + 1):
+            self.assertEqual(self.issue(), "expired")
+            self.assertEqual(self.opening_status(), "expired")
+            self.owner_post(self.opening + "/confirm", self.confirmation, 409)
+        with db_session(self.db_path) as conn:
+            conn.execute("update opening_consents set expires_at=0")
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+        with self.assertRaises(ConflictError):
+            self.issue()
+        self.assertEqual(self.owner_post(self.opening + "/cancel", self.confirmation)["status"], "canceled")
+
+    def test_center_audit_failure_rolls_back_seal_and_allows_retry(self):
+        self.prepare_worker()
+        with mock.patch("kiwi_catalog.services.opening_issuer.audit", side_effect=RuntimeError("test fault")):
+            with self.assertRaises(RuntimeError):
+                self.issue()
+        self.assertEqual(self.opening_status(), "awaiting_deployment")
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+        self.assertEqual(self.issue(), "issued")
+        grant = self.poll()
+        self.assertEqual(grant["grant"], self.poll()["grant"])
+        self.assertEqual(set(grant["scopes"]), {"runtime:bind", "card:publish", "heartbeat"})
+        self.assertEqual(self.opening_status(), "authorized")
+
+    def test_center_unlinked_intent_is_pending_without_portal_or_identity_disclosure(self):
+        from kiwi_catalog.services.connector_identity import issue_merchant_token
+        from tests.test_service_status import _call as read_status
+
+        self.start_opening()
+        with db_session(self.db_path) as conn:
+            token = issue_merchant_token(
+                conn, account_id=self.approval["account_id"], merchant_id=self.merchant_id, scope="catalog:read",
+                now=datetime.now(UTC).replace(microsecond=0).isoformat(),
+            )["access_token"]
+        status, reply = read_status(self.app, "Bearer " + token)
+        self.assertEqual(status, 200)
+        self.assertEqual(reply["catalog_store_state"], "pending")
+        self.assertEqual(reply["onboarding"]["authorization_url"], "")
+        self.assertNotIn(self.opening[1:], json.dumps(reply))
+        self.assertEqual(reply["opening_ref"], canonical_digest([
+            "kiwi.opening-resume.v1", self.merchant_id, self.opening[1:], self.confirmation["intent_digest"],
+        ]))
+        with db_session(self.db_path) as conn:
+            conn.execute("update opening_consents set expires_at=0")
+        self.assertNotIn("opening_ref", read_status(self.app, "Bearer " + token)[1])
+
+    def test_center_never_accepts_caller_targets_or_stores_private_file_data(self):
+        for field in ["merchant_id", "account_id", "app_id", "runtime_origin", "file_path", "evidence", "signature"]:
+            self.owner_post("", {**self.opening_request(), field: "not-allowed"}, 400)
+        for batch in ({"digest": "test", "rows": 1}, {**self.opening_request()["batch"], "rows": True},
+                      {**self.opening_request()["batch"], "cells": ["private"]}):
+            self.owner_post("", {**self.opening_request(), "batch": batch}, 400)
+        self._create_legacy_binding()
+        self.owner_post("", self.opening_request(), 409)
+        with db_session(self.db_path) as conn:
+            conn.execute("update runtime_bindings set status='revoked'")
+        self.owner_post("", self.opening_request(), 409)
+
+    def test_center_migration_64_preserves_existing_store_and_is_repeatable(self):
+        from kiwi_catalog.db.migrations import run_migrations
+
+        self._create_legacy_binding()
+        with db_session(self.db_path) as conn:
+            before = tuple(conn.execute("select * from runtime_bindings").fetchone())
+            for table in ("deployment_evidence", "opening_consents", "opening_audit", "opening_intents"):
+                conn.execute("drop table " + table)
+            conn.execute("pragma user_version=64")
+            for _ in range(2):
+                run_migrations(conn)
+                self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 65)
+                self.assertEqual(tuple(conn.execute("select * from runtime_bindings").fetchone()), before)
+                self.assertEqual(conn.execute("select count(*) from opening_intents").fetchone()[0], 0)
+
+    def test_center_allows_opening_without_excel_and_marks_owner_response_private(self):
+        request = self.opening_request()
+        del request["batch"]
+        response = self.client.post(self.center, json=request, headers={"origin": "https://catalog.test"})
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.json()["batch"])
+        self.assertNotIn("__no_store__", response.json())
+        self.assertIn("no-store", response.headers["cache-control"])
+        self.owner_post("", {**request, "profile": {**request["profile"],
+                          "description": "https://example.test/?sharecode=private"}}, 400)
+
+    def test_center_connector_only_correlates_a_confirmed_unassigned_original(self):
+        from kiwi_catalog.services.connector_identity import issue_merchant_token
+        from tests.test_service_status import _call as read_status
+
+        self.prepare_worker(confirm=False)
+        with db_session(self.db_path) as conn:
+            token = issue_merchant_token(
+                conn, account_id=self.approval["account_id"], merchant_id=self.merchant_id, scope="catalog:read",
+                now=datetime.now(UTC).replace(microsecond=0).isoformat(),
+            )["access_token"]
+
+        def status():
+            response, result = read_status(self.app, "Bearer " + token)
+            self.assertEqual(response, 200)
+            self.assertEqual(result["catalog_store_state"], "pending")
+            return result
+
+        self.assertNotIn("opening_ref", status())
+        self.owner_post(self.opening + "/confirm", self.confirmation)
+        self.assertIn("opening_ref", status())
+        self.issue(issued_at=int(time.time()))
+        self.assertNotIn("opening_ref", status())
+
+    def test_center_preserves_original_app_after_pre_bind_withdrawal(self):
+        self.prepare_worker()
+        self.issue()
+        self.owner_post(self.opening + "/cancel", self.confirmation)
+        request = {**self.opening_request(), "request_id": "test-request-00002"}
+        view = self.owner_post("", request)
+        self.owner_post("/" + view["opening_id"] + "/confirm", {"intent_digest": view["intent_digest"]})
+        self.enrollment = "enr_another"
+        self._insert_enrollment(enrollment_id=self.enrollment, status="ready_for_authorization")
+        self.store_preview(self.signature, **self.preview)
+        with self.assertRaisesRegex(ConflictError, "original application"):
+            self.issue(opening_id=view["opening_id"], intent_digest=view["intent_digest"],
+                       enrollment_id=self.enrollment, deployment_id="second-deployment", issued_at=int(time.time()))

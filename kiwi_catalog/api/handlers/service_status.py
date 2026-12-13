@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -181,12 +182,32 @@ def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, An
         # This public identifier is a lookup hint, never an authorization grant.
         recovery_hint: dict[str, Any] = {}
         verified = account["status"] == "active" and account["email_verified"] == 1 and bool(merchant_id)
+        continuation: dict[str, str] = {}
         if not verified:
             store_state = "unverified"
         elif len(candidates) > 1:
             store_state = "multiple"
         elif enrollment_status in ("awaiting_merchant_confirmation", "binding"):
             store_state = "pending"
+        elif not binding and not enrollment and conn.execute(
+            "select 1 from opening_intents where merchant_id=? and canceled_at is null", (merchant_id,),
+        ).fetchone():
+            store_state = "pending"
+            # Only the original, confirmed, still unassigned intent may continue.
+            # The reference alone contains neither the owner proof nor the opening id.
+            confirmed = conn.execute(
+                "select i.opening_id,i.intent_digest from opening_intents i "
+                "join opening_consents c using(opening_id) left join deployment_evidence d using(opening_id) "
+                "where i.merchant_id=? and i.account_id=? and i.canceled_at is null and d.opening_id is null "
+                "and c.intent_digest=i.intent_digest and c.confirmed_at<=? and c.expires_at>?",
+                (merchant_id, identity["account_id"], int(time.time()), int(time.time())),
+            ).fetchone()
+            if confirmed and not _catalog_history(conn, merchant_id):
+                from kiwi_catalog.a2a.enrollment_canonical import canonical_digest
+
+                continuation["opening_ref"] = canonical_digest([
+                    "kiwi.opening-resume.v1", merchant_id, confirmed["opening_id"], confirmed["intent_digest"],
+                ])
         elif binding is not None or enrollment is not None or _catalog_history(conn, merchant_id):
             store_state = "history"
         else:
@@ -225,6 +246,7 @@ def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, An
         return {
             "ok": True,
             "catalog_store_state": store_state,
+            **continuation,
             "account": {
                 "merchant_id": merchant_id,
                 "email_verified": bool(account["email_verified"]),

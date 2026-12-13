@@ -8,6 +8,33 @@
 
 Catalog 在完成设备签名、时效和防重放检查后，读取受信服务提供的许可。只开放已有的绑定、名片发布和心跳权限，不授予运营、Excel 发布或支付权限。已有绑定、历史绑定或已发布商品需按原店处理。不能用开店重启已暂停或撤销的业务。
 
+## Catalog 授权中心（schema 65，本地候选）
+
+WorkBuddy 提供会话、账号侧应用清单和托管能力，Catalog 保存本人同意并决定是否签发，Kiwi Merchant Runtime 负责接待和经营。公开资料属于目录，首批 Excel 留在本机，经营权限仍由原实例独立授予。首次公开后，店主走原店治理流程。
+
+### 商家会话接口
+
+读写均须原商家的已验证、有效登录 Cookie。写请求的 Origin 必须与配置的 HTTPS Catalog 来源完全一致。账号和商家取自会话。页面与 API 不接收应用目标或签发材料。响应禁止缓存。
+
+| 操作 | 请求与结果 |
+|---|---|
+| `POST /v1/accounts/store-openings` | 提交 16–96 位不透明 `request_id`、`profile`（name、description、organization、version），可带 `batch`（digest、rows）。同一账号同一请求号重试返回原单。改内容、已有原店记录或另有未撤回申请返回 409 |
+| `GET /v1/accounts/store-openings/{opening_id}` | 只读本人申请。以 `current` 查询未撤回的原单。无匹配返回 404，不能据此另开店 |
+| `POST /v1/accounts/store-openings/{opening_id}/confirm` | 仅接受明确编号与正文 `{"intent_digest":"sha256:…"}`。确认冻结资料及可选首批摘要，30 分钟内办理，重试不延期 |
+| `POST /v1/accounts/store-openings/{opening_id}/cancel` | 同一编号和摘要。首次公开前撤回原申请，连同原接入和符合条件的绑定一起撤销。已公开或目标冲突时返回 409 |
+
+私有门户扩展的 `/portal/openings/{opening_id}` 提供本人核对、确认、撤回与刷新。登录后只返回原申请。打开页面没有写入效果。批次仅保存带 `sha256:` 前缀的文件摘要与正整数行数，不接受原文件、路径和单元格。确认批次不授予商品写权限。
+
+`awaiting_consent` → `awaiting_deployment` → `issued` → `authorized` → `bound` → `published`。以原接入记录核对后续进度，`published` 仅表示首次名片已公开。遇到 `expired`、`canceled` 或 `needs_review` 停止自动办理。进度查询不交换设备凭据。
+
+### 原申请续办和私有签发
+
+- 连接器的 `catalog_store_state=pending` 仍拦截新申请。仅同账号确认有效、尚未分配设备且无原店记录时，返回 `opening_ref`。取规范化数组 `["kiwi.opening-resume.v1", merchant_id, opening_id, intent_digest]` 的 SHA-256。可信宿主独立读取原单，核对引用、账号、有效期、店名与指定表格，再查完整账号下的原店。单独一个引用不能批准开店。
+- `services/opening_issuer.py` 的 `issue` 只供内部工作进程调用。独立适配器签署 `kiwi.workbuddy-deployment.v1`，覆盖账号与商家、申请及摘要、完整账号清单与历史店数量、应用与部署编号、控制权、安装状态、目标与运行制品摘要、设备、来源、公钥指纹、代次、名片及有效期。要求平台证据公钥 `KIWI_CATALOG_OPENING_HOST_PUBLIC_KEY_HEX` 与 Catalog 许可公钥 `KIWI_CATALOG_OPENING_PUBLIC_KEY_HEX` 不同，两个制品摘要均须匹配 `KIWI_CATALOG_OPENING_ARTIFACT_DIGEST`。未配置或校验失败不签发。
+- 私钥只由隔离签名器持有。外层签名域为 `kiwi.catalog-opening.v1`，绑定申请、同意内容、证据摘要和原 v1 许可。许可不超过 300 秒且不超出同意和证据的剩余有效期。设备持钥轮询后，许可消费、原接入授权与审计同时提交。沿用原接入挑战与名片发布协议。
+- `opening_intents`、`opening_consents`、`deployment_evidence`、`opening_audit` 是增量表。证据仅保存摘要、关联编号与签名许可。首版未接正式凭据托管、真实平台回执投递和独立审计归档。已经进入中心的商家不会退回旧文件许可，旧配对和未迁入的文件演练单独验证。
+- 跨仓使用 Kiwi 的 `node scripts/verify-enrollment-cross-repo.mjs --opening-center`。验证使用临时测试签名器、模拟平台清单及本地程序目录。不能证明真实托管运行版本、平台身份或外网可达性。正式环境须在授权后单独验证。
+
 ## 新店等待许可时不进入旧配对流程
 
 新开店时，WorkBuddy 托管来源和开店资料摘要共同标识这类申请。该标识只决定应走的办理流程，不证明应用归属或授权有效。账号服务状态如能关联到这笔待授权申请，仍返回 `catalog_store_state=pending`，但不提供旧配对地址和对应的过期时间。尚未关联账号的申请仍须通过原申请查询，不能只凭目录空记录另开店。
@@ -35,7 +62,7 @@ Catalog 还核对名片内的 Ed25519 公钥及密钥编号是否对应设备接
 
 ## 从批准到首次公开持续核对原账号
 
-通过独立许可的新开店申请继续使用现有的设备授权、绑定和名片接口。Catalog 在内部将这次接入凭据与获批的账号、商家、目录智能体、应用资料版本、运行来源、密钥、授权代次和名片摘要关联。凭据对外仍是不透明字符串，数据库仍只持久化其摘要，不新增表或对外字段。绑定时使用的签名和外部端点挑战继续保留。
+通过独立许可的新开店申请继续使用现有的设备授权、绑定和名片接口。Catalog 在内部将这次接入凭据与获批的账号、商家、目录智能体、应用资料版本、运行来源、密钥、授权代次和名片摘要关联。凭据对外仍是不透明字符串，原接入表仍只持久化接入凭据摘要。绑定时使用的签名和外部端点挑战继续保留。
 
 - 设备重复查询、发出绑定挑战前以及挑战返回后的提交事务中，重新读取原账号状态和店铺归属。停用、失去验证、换账号或获批资料版本不匹配时，停止推进。不能用当前能登录的另一个账号替代原账号。
 - 在创建和激活首次名片时，分别核对提交内容和库内待激活版本的实际摘要。只有获批的完整名片可公开。创建版本成功与公开生效分开判断。
@@ -62,7 +89,7 @@ python -m pytest -q tests/test_store_opening.py tests/test_enrollment_pairing.py
 
 在相邻 Kiwi 仓构建后运行 `node scripts/verify-enrollment-cross-repo.mjs --store-opening`。测试脚本模拟可信的部署签发方，验证从开店授权到签名上架和买家搜索的链路。原有不带参数的验证继续覆盖传统配对。
 
-## 私有接口
+## 旧文件许可的私有接口
 
 两个设置同时提供时才接受许可。由部署者在 Catalog 端单独配置，不能从 HTTP、用户上传或会话参数设置。
 
@@ -71,9 +98,9 @@ python -m pytest -q tests/test_store_opening.py tests/test_enrollment_pairing.py
 
 文件含 `approval` 与 `signature` 两个字段。后者是对前者规范化字节的 Ed25519 签名，使用十六进制表示。许可的完整字段见 `services/store_opening.py` 及跨仓测试。用途固定为 `kiwi.open-new-store.v1`，绑定目标 Catalog、已验证账号、商家、应用、接入编号、HTTPS 来源、公钥指纹、运行代次、服务代次、名片摘要和授权动作。时效不超过 300 秒。签发方须自行从可信渠道确定这些事实，不能回签调用方任意提供的请求体。
 
-当前实现未新增公共接口和迁移表。业务授权与现有接入状态变更在同一事务完成。匹配失败不会消耗接入授权，后续仍参照现有设备签名与限流处理。
+旧文件通道本身不需要新增公共接口或迁移表。业务授权与现有接入状态变更在同一事务完成。匹配失败不会消耗接入授权，后续仍参照现有设备签名与限流处理。
 
-## 首次公开前撤销开店许可
+## 旧文件许可在首次公开前的撤销
 
 店主可在可信签发方的受保护渠道撤回开店同意。当前只实现 Catalog 处理端和隔离测试，真实平台的本人确认、签发与投递仍须接入。该处理端不会撤回 Excel 选择、删除应用、使已公开店铺停业或变更历史商品。
 

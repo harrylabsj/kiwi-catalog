@@ -555,6 +555,22 @@ RouteEntry(
         "/v1/accounts/agents",
         lambda db_path, payload, query, **kw: _v1_account_list_agents(db_path, payload, query),
     ),
+RouteEntry({"POST"}, "/v1/accounts/store-openings",
+          lambda db_path, payload, query, **kw: accounts_handlers.store_opening(
+              db_path, payload, "create"
+          )),
+RouteEntry({"GET"}, "/v1/accounts/store-openings/{opening_id}",
+          lambda db_path, payload, query, opening_id: accounts_handlers.store_opening(
+              db_path, payload, "read", opening_id
+          )),
+RouteEntry({"POST"}, "/v1/accounts/store-openings/{opening_id}/confirm",
+          lambda db_path, payload, query, opening_id: accounts_handlers.store_opening(
+              db_path, payload, "confirm", opening_id
+          )),
+RouteEntry({"POST"}, "/v1/accounts/store-openings/{opening_id}/cancel",
+          lambda db_path, payload, query, opening_id: accounts_handlers.store_opening(
+              db_path, payload, "cancel", opening_id
+          )),
 RouteEntry({"GET"}, "/v1/accounts/enrollments/{enrollment_id}",
           lambda db_path, payload, query, enrollment_id: accounts_handlers.enrollment_detail(db_path, enrollment_id, payload)),
 RouteEntry({"POST"}, "/v1/accounts/enrollments/{enrollment_id}/authorize",
