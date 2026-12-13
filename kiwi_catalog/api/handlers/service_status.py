@@ -10,7 +10,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -66,11 +69,44 @@ def _onboarding_status(enrollment: Any, publication: Any) -> str:
     return "failed"
 
 
+def _binding_live(expires_at: str) -> bool:
+    if expires_at == "":
+        return True
+    try:
+        expiry = datetime.fromisoformat(expires_at)
+        return expiry.tzinfo is not None and expiry > datetime.now(UTC)
+    except (TypeError, ValueError):
+        return False
+
+
+def _binding_ref(binding: Any) -> str:
+    """Correlate an account lookup with the independently signed binding in Kiwi."""
+    fields = [binding[k] for k in ("merchant_id", "catalog_agent_id", "binding_id", "key_thumbprint",
+                                    "runtime_origin", "a2a_endpoint")]
+    if not all(isinstance(v, str) and v for v in fields) or binding["binding_version"] < 1:
+        return ""
+    value = ["kiwi-store/v1", *fields, binding["binding_version"]]
+    return "bound_" + hashlib.sha256(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+def _catalog_history(conn: Any, merchant_id: str) -> bool:
+    # A revoked binding, a withdrawn card or an inactive listing still belongs
+    # to the original store. A task-local empty list cannot erase its history.
+    return conn.execute(
+        "select 1 from runtime_bindings where merchant_id=? "
+        "union all select 1 from commerce_listings where merchant_id=? "
+        "union all select 1 from card_publications c join catalog_agents a on a.catalog_agent_id=c.catalog_agent_id "
+        "where a.merchant_id=? limit 1", (merchant_id, merchant_id, merchant_id),
+    ).fetchone() is not None
+
+
 def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, Any]:
     """只按有效连接器凭据中的商家身份读取服务状态，不接收商家 ID 参数。"""
     with db_session(db_path) as conn:
         identity = _merchant_identity(conn, payload)
         merchant_id = str(identity["merchant_id"])
+        if not conn.in_transaction:
+            conn.execute("begin")
         account = conn.execute(
             "select merchant_id,email_verified,status from merchant_accounts where account_id=? and merchant_id=?",
             (int(identity["account_id"]), merchant_id),
@@ -79,11 +115,12 @@ def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, An
             raise NotFoundError("merchant account not found")
 
         candidates = conn.execute(
-            "select binding_id,catalog_agent_id,runtime_origin,status from runtime_bindings "
+            "select binding_id,catalog_agent_id,merchant_id,runtime_origin,status,binding_version,"
+            "key_id,key_thumbprint,service_epoch,a2a_endpoint,expires_at from runtime_bindings "
             "where merchant_id=? and status<>'revoked' order by binding_version desc limit 2",
             (merchant_id,),
         ).fetchall()
-        binding = candidates[0] if candidates else None
+        binding = candidates[0] if len(candidates) == 1 else None
         agent = None
         publication = None
         if binding is not None:
@@ -97,7 +134,8 @@ def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, An
                 (str(binding["catalog_agent_id"]),),
             ).fetchone()
         enrollment = conn.execute(
-            "select enrollment_id,status,expires_at,catalog_agent_id from enrollments "
+            "select enrollment_id,status,expires_at,catalog_agent_id,binding_id,expected_binding_version,"
+            "key_thumbprint,service_epoch,key_id,runtime_origin,a2a_endpoint from enrollments "
             "where merchant_id=? order by created_at desc,enrollment_id desc limit 1",
             (merchant_id,),
         ).fetchone()
@@ -139,17 +177,52 @@ def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, An
         published = publication is not None and str(publication["publication_state"]) == "ACTIVE"
         # Only a unique, account-owned active store can be selected for recovery.
         # This public identifier is a lookup hint, never an authorization grant.
-        recovery_hint = {}
+        recovery_hint: dict[str, Any] = {}
+        verified = account["status"] == "active" and account["email_verified"] == 1 and bool(merchant_id)
+        if not verified:
+            store_state = "unverified"
+        elif len(candidates) > 1:
+            store_state = "multiple"
+        elif enrollment_status in ("awaiting_merchant_confirmation", "binding"):
+            store_state = "pending"
+        elif binding is not None or enrollment is not None or _catalog_history(conn, merchant_id):
+            store_state = "history"
+        else:
+            store_state = "no_catalog_record"
         if (
-            len(candidates) == 1 and binding is not None and binding["status"] == "active"
-            and account["status"] == "active" and account["email_verified"] == 1
+            verified and binding is not None and binding["status"] == "active"
+            and _binding_live(binding["expires_at"])
             and agent is not None and agent["administrative_state"] == "active"
             and published and enrollment_status == "published" and enrollment is not None
             and enrollment["catalog_agent_id"] == binding["catalog_agent_id"]
+            and enrollment["binding_id"] == binding["binding_id"]
+            and enrollment["expected_binding_version"] == binding["binding_version"]
+            and enrollment["key_thumbprint"] == binding["key_thumbprint"]
+            and enrollment["key_id"] == binding["key_id"]
+            and enrollment["runtime_origin"] == binding["runtime_origin"]
+            and enrollment["a2a_endpoint"] == binding["a2a_endpoint"]
+            and enrollment["service_epoch"] == binding["service_epoch"]
+            and publication is not None and publication["active_revision"] > 0
         ):
-            recovery_hint["agent_id"] = str(binding["catalog_agent_id"])
+            from kiwi_catalog.services.enrollments import verify_opening_binding_owner
+
+            try:
+                verify_opening_binding_owner(conn, binding, account_id=int(identity["account_id"]))
+                reference = _binding_ref(binding)
+                if reference:
+                    store_state = "recoverable"
+                    recovery_hint = {"agent_id": str(binding["catalog_agent_id"]), "binding_ref": reference,
+                                     "card_revision": publication["active_revision"]}
+            except PermissionDenied:
+                store_state = "unverified"
+        if store_state in ("multiple", "unverified"):
+            awaiting = False
+        progress = merchant_launch.progress(conn, merchant_id, str(binding["binding_id"]) if binding else "")
+        if store_state == "no_catalog_record" and progress.get("started_at"):
+            store_state = "intent_only"
         return {
             "ok": True,
+            "catalog_store_state": store_state,
             "account": {
                 "merchant_id": merchant_id,
                 "email_verified": bool(account["email_verified"]),
@@ -162,12 +235,12 @@ def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, An
             "card": {
                 "published": published,
                 **recovery_hint,
-                "origin": _origin(str(binding["runtime_origin"] or "")) if binding is not None and published else "",
+                "origin": _origin(str(binding["runtime_origin"] or "")) if binding is not None and recovery_hint else "",
                 "verification_level": verification_level,
             },
             "presence": {"state": presence, "last_seen_at": last_seen_at},
             "listings": listings,
-            "first_product": merchant_launch.progress(conn, merchant_id, str(binding["binding_id"]) if binding else ""),
+            "first_product": progress,
         }
 
 

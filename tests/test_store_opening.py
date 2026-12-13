@@ -501,6 +501,34 @@ class StoreOpeningTests(EnrollmentFixture):
                          (self.enrollment,))
         return agent, binding
 
+    def test_status_cannot_offer_a_different_account_the_original_opening(self):
+        from kiwi_catalog.services.connector_identity import issue_merchant_token
+        from tests.test_service_status import _call as read_status
+
+        self.published_store()
+        owner_id = self.approval["account_id"]
+        with db_session(self.db_path) as conn:
+            other = conn.execute(
+                "insert into merchant_accounts(email,password_hash,merchant_name,merchant_id,status,"
+                "email_verified,created_at,updated_at) values(?,?,?,?, 'active',1,?,?)",
+                ("isolated-second@example.test", "fixture", "same store", self.merchant_id,
+                 datetime.now(UTC).isoformat(), datetime.now(UTC).isoformat()),
+            ).lastrowid
+            def issue(account):
+                return "Bearer " + issue_merchant_token(
+                    conn, account_id=account, merchant_id=self.merchant_id, scope="catalog:read",
+                    now=datetime.now(UTC).replace(microsecond=0).isoformat(),
+                )["access_token"]
+            original, alternate = issue(owner_id), issue(other)
+        for token, expected in [(original, "recoverable"), (alternate, "unverified"), (original, "recoverable")]:
+            status, data = read_status(self.app, token)
+            self.assertEqual(status, 200)
+            self.assertEqual(data["catalog_store_state"], expected)
+            self.assertEqual("binding_ref" in data["card"], token == original)
+            if token == alternate:
+                self.assertNotIn("agent_id", data["card"])
+                self.assertEqual(data["card"]["origin"], "")
+
     def test_published_store_keeps_original_owner_across_account_changes_and_retries(self):
         from kiwi_catalog.listings.contracts import validate_publish_payload
         from tests.test_listings_binding_auth import _call_route

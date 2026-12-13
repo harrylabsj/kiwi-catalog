@@ -89,6 +89,7 @@ class ServiceStatusApiTest(unittest.TestCase):
         auth = "Bearer " + self.tokens["mkt_a"]
         self.assertEqual(_call_http(self.app, "POST", endpoint, b"{}", authorization=auth)[0], 403)
         self.assertIsNone(_call(self.app, auth)[1]["first_product"]["started_at"])
+        self.assertEqual(_call(self.app, auth)[1]["catalog_store_state"], "no_catalog_record")
         with db_session(self.db_path) as conn:
             account = conn.execute("select account_id from merchant_accounts where merchant_id='mkt_a'").fetchone()
             token = connector_identity.issue_merchant_token(
@@ -101,6 +102,7 @@ class ServiceStatusApiTest(unittest.TestCase):
             self.assertEqual(result[0], 200, result)
             self.assertEqual(result[1]["first"], expected)
         self.assertIsNotNone(_call(self.app, auth)[1]["first_product"]["started_at"])
+        self.assertEqual(_call(self.app, auth)[1]["catalog_store_state"], "intent_only")
         self.assertIsNone(_call(self.app, "Bearer " + self.tokens["mkt_b"])[1]["first_product"]["started_at"])
         self.assertGreaterEqual(_call_http(self.app, "POST", endpoint, b'{"merchant_id":"mkt_b"}',
                                           authorization=write)[0], 400)
@@ -113,6 +115,7 @@ class ServiceStatusApiTest(unittest.TestCase):
         status, data = _call(self.app, "Bearer " + self.tokens["mkt_a"])
         self.assertEqual(status, 200)
         self.assertFalse(data["account"]["email_verified"])
+        self.assertEqual(data["catalog_store_state"], "unverified")
         self.assertEqual(data["onboarding"]["status"], "not_started")
 
     def test_waiting_confirmation_does_not_leak_pairing_or_grant_secrets(self):
@@ -141,13 +144,14 @@ class ServiceStatusApiTest(unittest.TestCase):
             conn.commit()
         status, data = _call(self.app, "Bearer " + self.tokens["mkt_a"])
         self.assertEqual(status, 200)
+        self.assertEqual(data["catalog_store_state"], "pending")
         self.assertEqual(data["onboarding"]["status"], "awaiting_merchant_confirmation")
         self.assertEqual(data["onboarding"]["authorization_url"], "https://catalog.example/portal/connect/enr_a")
         rendered = json.dumps(data)
         for secret in ("PRIVATE-CODE", "user_code", "device_code", "grant"):
             self.assertNotIn(secret, rendered)
 
-    def test_published_freshness_quota_and_cross_merchant_isolation(self):
+    def seed_published_shops(self):
         now = datetime.now(UTC).replace(microsecond=0).isoformat()
         with db_session(self.db_path) as conn:
             for merchant, last_seen in (("mkt_a", now), ("mkt_b", "2020-01-01T00:00:00+00:00")):
@@ -166,7 +170,7 @@ class ServiceStatusApiTest(unittest.TestCase):
                         f"b_{merchant}",
                         agent,
                         merchant,
-                        "https://runtime.example/path",
+                        "https://runtime.example",
                         "https://runtime.example/a2a",
                         "key",
                         "thumb",
@@ -198,6 +202,8 @@ class ServiceStatusApiTest(unittest.TestCase):
                         now,
                     ),
                 )
+                conn.execute("update enrollments set binding_id=? where enrollment_id=?",
+                             (f"b_{merchant}", f"e_{merchant}"))
                 conn.execute(
                     "insert into commerce_listings(listing_id,listing_type,owner_agent_id,merchant_id,title,category,"
                     "listing_digest,publication_state,published_at,updated_at,fresh_until,created_at) values(?, 'product', ?, ?, 'x','x',"
@@ -205,6 +211,9 @@ class ServiceStatusApiTest(unittest.TestCase):
                     (f"l_{merchant}", agent, merchant, now, now, now, now),
                 )
             conn.commit()
+
+    def test_published_freshness_quota_and_cross_merchant_isolation(self):
+        self.seed_published_shops()
         status, a = _call(self.app, "Bearer " + self.tokens["mkt_a"])
         status_b, b = _call(self.app, "Bearer " + self.tokens["mkt_b"])
         self.assertEqual(status, 200)
@@ -216,6 +225,12 @@ class ServiceStatusApiTest(unittest.TestCase):
         self.assertEqual(a["listings"], {"used": 1, "total": 5, "plan": "lite", "plan_label": "Lite"})
         self.assertEqual(b["presence"]["state"], "stale")
         self.assertNotIn("mkt_b", json.dumps(a))
+        self.assertEqual(a["catalog_store_state"], "recoverable")
+        self.assertEqual(a["card"]["card_revision"], 1)
+        expected = ["kiwi-store/v1", "mkt_a", "cagt_mkt_a", "b_mkt_a", "thumb",
+                    "https://runtime.example", "https://runtime.example/a2a", 1]
+        self.assertEqual(a["card"]["binding_ref"], "bound_" + hashlib.sha256(
+            json.dumps(expected, separators=(",", ":")).encode()).hexdigest())
         self.assertEqual(a["card"]["agent_id"], "cagt_mkt_a")
         self.assertEqual(b["card"]["agent_id"], "cagt_mkt_b")
         def merchant_card():
@@ -234,6 +249,35 @@ class ServiceStatusApiTest(unittest.TestCase):
             conn.execute("update runtime_bindings set merchant_id='mkt_a' where merchant_id='mkt_b'")
             conn.commit()
         self.assertNotIn("agent_id", merchant_card())
+
+
+    def test_revoked_or_incomplete_store_history_is_not_an_empty_account(self):
+        self.seed_published_shops()
+        def observe():
+            status, data = _call(self.app, "Bearer " + self.tokens["mkt_a"])
+            self.assertEqual(status, 200)
+            self.assertFalse({"agent_id", "binding_ref", "card_revision"}.intersection(data["card"]))
+            self.assertEqual(data["card"]["origin"], "")
+            return data["catalog_store_state"]
+        for query, expected in [
+            ("update runtime_bindings set merchant_id='mkt_a' where binding_id='b_mkt_b'", "multiple"),
+            ("update runtime_bindings set merchant_id='mkt_b' where binding_id='b_mkt_b'", None),
+            ("update runtime_bindings set expires_at='2001-01-01T00:00:00+00:00' where binding_id='b_mkt_a'", "history"),
+            ("update runtime_bindings set expires_at='bad-date' where binding_id='b_mkt_a'", "history"),
+            ("update runtime_bindings set expires_at='',status='paused' where binding_id='b_mkt_a'", "history"),
+            ("update runtime_bindings set status='active',binding_version=2 where binding_id='b_mkt_a'", "history"),
+            ("update enrollments set expected_binding_version=2,binding_id='stale' where merchant_id='mkt_a'", "history"),
+            ("delete from enrollments where merchant_id='mkt_a'", "history"),
+            ("update runtime_bindings set status='revoked' where merchant_id='mkt_a'", "history"),
+            ("delete from card_publications where catalog_agent_id='cagt_mkt_a'", "history"),
+            ("delete from runtime_bindings where merchant_id='mkt_a'", "history"),
+            ("update commerce_listings set publication_state='WITHDRAWN' where merchant_id='mkt_a'", "history"),
+            ("delete from commerce_listings where merchant_id='mkt_a'", "no_catalog_record"),
+        ]:
+            with db_session(self.db_path) as conn:
+                conn.execute(query)
+            if expected:
+                self.assertEqual(observe(), expected, query)
 
 
 if __name__ == "__main__":

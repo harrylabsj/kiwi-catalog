@@ -104,7 +104,7 @@ def _opening_grant(
 
 
 def current_enrollment_grant(
-    conn: sqlite3.Connection, row: sqlite3.Row, *, card: Any = None,
+    conn: sqlite3.Connection, row: sqlite3.Row, *, card: Any = None, account_id: int | None = None,
 ) -> str | None:
     """Check the same owner again after asynchronous steps, without rereading an expired receipt."""
     seed = _stable_grant(str(row["enrollment_id"]), str(row["device_code_hash"]))
@@ -126,13 +126,17 @@ def current_enrollment_grant(
         (merchant, agent),
     )
     for account in accounts:
+        if account_id is not None and account["account_id"] != account_id:
+            continue
         grant = _opening_grant(seed, row, account["account_id"], merchant, agent, row["approved_card_digest"])
         if hmac.compare_digest(_hash(grant), stored):
             return grant
     return None
 
 
-def verify_opening_binding_owner(conn: sqlite3.Connection, binding: sqlite3.Row) -> None:
+def verify_opening_binding_owner(
+    conn: sqlite3.Connection, binding: sqlite3.Row, *, account_id: int | None = None,
+) -> None:
     """Keep the original owner attached to signed WorkBuddy operations after activation.
 
     Only the WorkBuddy opening profile carries an application commitment. Old
@@ -156,7 +160,7 @@ def verify_opening_binding_owner(conn: sqlite3.Connection, binding: sqlite3.Row)
             or not re.fullmatch(r"[a-f0-9]{64}", str(row["grant_hash"]))):
         raise unavailable
     try:
-        current = current_enrollment_grant(conn, row)
+        current = current_enrollment_grant(conn, row, account_id=account_id)
     except (RuntimeError, ValidationError):
         raise unavailable from None
     if current is None:
