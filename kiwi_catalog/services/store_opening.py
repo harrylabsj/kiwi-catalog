@@ -25,15 +25,15 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat,
 from kiwi_catalog.a2a.binding_claims import jwk_thumbprint
 from kiwi_catalog.a2a.enrollment_canonical import canonical_bytes, canonical_digest
 from kiwi_catalog.agent_catalog.sqlite_repository import append_catalog_audit
-from kiwi_catalog.core.errors import ValidationError
-from kiwi_catalog.db.session import now_iso
+from kiwi_catalog.core.errors import ConflictError, ValidationError
+from kiwi_catalog.db.session import now_iso, open_connection
 from kiwi_catalog.services.account_agents import ensure_my_catalog_agent
 
 PURPOSE = "kiwi.open-new-store.v1"
 MAX_TTL = 300
 
 
-def _receipt(enrollment_id: str) -> dict[str, Any] | None:
+def _receipt(enrollment_id: str, *, cancellation: bool = False) -> dict[str, Any] | None:
     directory = os.environ.get("KIWI_CATALOG_OPENING_RECEIPTS", "")
     key = os.environ.get("KIWI_CATALOG_OPENING_PUBLIC_KEY_HEX", "")
     if not directory or not re.fullmatch("[a-f0-9]{64}", key):
@@ -41,16 +41,17 @@ def _receipt(enrollment_id: str) -> dict[str, Any] | None:
     if not re.fullmatch("[A-Za-z0-9_-]{1,120}", enrollment_id) or not os.path.isabs(directory):
         return None
     try:
-        target = Path(directory) / (enrollment_id + ".json")
+        field = "cancellation" if cancellation else "approval"
+        target = Path(directory) / (enrollment_id + (".cancel.json" if cancellation else ".json"))
         fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_size > 8192:
                 return None
             document = json.loads(stream.read(8193))
-        if not isinstance(document, dict) or set(document) != {"approval", "signature"}:
+        if not isinstance(document, dict) or set(document) != {field, "signature"}:
             return None
-        approval = document["approval"]
+        approval = document[field]
         if not isinstance(approval, dict):
             return None
         signed = canonical_bytes(approval)
@@ -101,15 +102,8 @@ def _matches_application(enrollment: sqlite3.Row, proof: dict[str, Any]) -> bool
         return False
 
 
-def approve_if_verified(conn: sqlite3.Connection, enrollment: sqlite3.Row) -> bool:
-    """Call only after validating the device signature and consuming its nonce."""
-    from kiwi_catalog.services.enrollments import _grant_verified_enrollment
-
-    if enrollment["status"] != "ready_for_authorization" or enrollment["expires_at"] <= now_iso():
-        return False
-    proof = _receipt(enrollment["enrollment_id"])
-    if proof is None:
-        return False
+def _matches_target(enrollment: sqlite3.Row, proof: dict[str, Any]) -> bool:
+    """Match immutable claims. A withdrawal may outlive the original consent."""
     base = os.environ.get("KIWI_CATALOG_PUBLIC_BASE_URL", "").rstrip("/")
     if not base.startswith("https://") or not str(enrollment["runtime_origin"]).startswith("https://"):
         return False
@@ -131,18 +125,33 @@ def approve_if_verified(conn: sqlite3.Connection, enrollment: sqlite3.Row) -> bo
         return False
     if any(type(proof[k]) is not int for k in ("issued_at", "expires_at", "account_id")):
         return False
-    if not (proof["issued_at"] <= int(time.time()) < proof["expires_at"] <= proof["issued_at"] + MAX_TTL):
+    if not (proof["issued_at"] < proof["expires_at"] <= proof["issued_at"] + MAX_TTL):
         return False
     if any(not isinstance(proof[k], str) or not re.fullmatch("[A-Za-z0-9_-]{1,128}", proof[k])
            for k in ("app_id", "merchant_id")):
         return False
     if not _matches_application(enrollment, proof):
         return False
-    merchant = proof["merchant_id"]
     if not 0 < proof["account_id"] < 2**63:
         return False
-    if enrollment["merchant_id"] and enrollment["merchant_id"] != merchant:
+    if enrollment["merchant_id"] and enrollment["merchant_id"] != proof["merchant_id"]:
         return False
+    return True
+
+
+def approve_if_verified(conn: sqlite3.Connection, enrollment: sqlite3.Row) -> bool:
+    """Call only after validating the device signature and consuming its nonce."""
+    from kiwi_catalog.services.enrollments import _grant_verified_enrollment
+
+    if enrollment["status"] != "ready_for_authorization" or enrollment["expires_at"] <= now_iso():
+        return False
+    proof = _receipt(enrollment["enrollment_id"])
+    if proof is None or not _matches_target(enrollment, proof):
+        return False
+    if not proof["issued_at"] <= int(time.time()) < proof["expires_at"]:
+        return False
+    merchant = proof["merchant_id"]
+    base = proof["audience"]
     account = conn.execute(
         "select account_id, merchant_id, merchant_name from merchant_accounts "
         "where account_id=? and merchant_id=? and email_verified=1 and status='active'",
@@ -181,3 +190,80 @@ def approve_if_verified(conn: sqlite3.Connection, enrollment: sqlite3.Row) -> bo
         "approval_digest": canonical_digest(proof),
     })
     return True
+
+
+def cancel_opening(db_path: str | Path, enrollment_id: str) -> dict[str, Any]:
+    """Trusted provisioner entry point. Acknowledge only after a durable commit."""
+    from contextlib import closing
+
+    notice = _receipt(enrollment_id, cancellation=True)
+    if (not notice or set(notice) != {"purpose", "approval", "issued_at", "expires_at"}
+            or notice["purpose"] != "kiwi.cancel-new-store.v1" or not isinstance(notice["approval"], dict)
+            or any(type(notice[k]) is not int for k in ("issued_at", "expires_at"))):
+        raise ValidationError("invalid opening cancellation")
+    with closing(open_connection(db_path, migrate=False)) as conn, conn:
+        conn.execute("begin immediate")
+        row = conn.execute("select * from enrollments where enrollment_id=?", (enrollment_id,)).fetchone()
+        proof = notice["approval"]
+        if (row is None or not _matches_target(row, proof)
+                or not proof["issued_at"] <= notice["issued_at"] <= int(time.time())
+                < notice["expires_at"] <= notice["issued_at"] + MAX_TTL):
+            raise ValidationError("invalid or expired opening cancellation")
+        return _cancel_before_publication(conn, row, proof)
+
+
+def _cancel_before_publication(
+    conn: sqlite3.Connection, row: sqlite3.Row, proof: dict[str, Any],
+) -> dict[str, Any]:
+    from kiwi_catalog.services.agent_endpoints import sync_cloud_endpoints
+
+    enrollment_id, agent = row["enrollment_id"], row["catalog_agent_id"]
+    merchant, digest = proof["merchant_id"], canonical_digest(proof)
+    status = row["status"]
+    conflict = ConflictError("opening is not eligible for cancellation")
+    if status not in {"ready_for_authorization", "authorized", "bound", "canceled"}:
+        raise conflict
+    if status == "ready_for_authorization":
+        # Before the first poll the device has no owner. Require the matching
+        # issuer receipt, without granting anything or creating a catalog agent.
+        original = _receipt(enrollment_id)
+        if original is None or canonical_digest(original) != digest:
+            raise conflict
+    else:
+        # After approval the original file can be gone. Only the original
+        # automatic consent (or its exact cancellation) qualifies.
+        event = "store_opening_canceled" if status == "canceled" else "store_opening_approved"
+        if not conn.execute(
+            "select 1 from audit_events where event=? and json_extract(details_json,'$.enrollment_id')=? "
+            "and json_extract(details_json,'$.catalog_agent_id')=? and json_extract(details_json,'$.approval_digest')=? "
+            "limit 1", (event, enrollment_id, agent, digest),
+        ).fetchone():
+            raise conflict
+        if status == "canceled":
+            return {"status": "canceled", "changed": False}
+        if row["merchant_id"] != merchant or conn.execute(
+            "select 1 from card_publications where catalog_agent_id=?", (agent,),
+        ).fetchone():
+            raise conflict
+    if status == "bound":
+        # Never touch a subsequent binding, a live card or any product history.
+        changed = conn.execute(
+            "update runtime_bindings set status='revoked', updated_at=? where binding_id=? "
+            "and catalog_agent_id=? and merchant_id=? and binding_version=? and key_thumbprint=? "
+            "and runtime_origin=? and status='active'",
+            (now_iso(), row["binding_id"], agent, merchant, row["expected_binding_version"],
+             row["key_thumbprint"], row["runtime_origin"]),
+        ).rowcount
+        if changed != 1:
+            raise conflict
+        sync_cloud_endpoints(conn, agent, now_iso())
+        append_catalog_audit(conn, agent, "opening_provisioner", "runtime_binding_revoked",
+                             {"binding_id": row["binding_id"], "channel": "opening_cancellation"})
+    conn.execute(
+        "update enrollments set status='canceled', authorization_epoch=authorization_epoch+1 where enrollment_id=?",
+        (enrollment_id,),
+    )
+    append_catalog_audit(conn, agent, "opening_provisioner", "store_opening_canceled", {
+        "enrollment_id": enrollment_id, "approval_digest": digest, "previous_status": status,
+    })
+    return {"status": "canceled", "changed": True}

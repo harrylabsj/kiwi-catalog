@@ -15,7 +15,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from kiwi_catalog.a2a.enrollment_canonical import canonical_bytes, canonical_digest
+from kiwi_catalog.core.errors import ConflictError, ValidationError
 from kiwi_catalog.db.session import db_session
+from kiwi_catalog.services.store_opening import cancel_opening
 from kiwi_catalog.discovery.fetcher import FetchResult, ProfileFetcher
 from tests.test_cloud_binding import _b64url, _call, _jws
 from tests.test_enrollment_security import EnrollmentFixture, RUNTIME_ORIGIN
@@ -96,6 +98,120 @@ class StoreOpeningTests(EnrollmentFixture):
                                {"device_code": self.device, **extras}, signature=signature)
         self.assertEqual(status, expected_status, result)
         return result
+
+    def notice(self, signer=None, **updates):
+        now = int(time.time())
+        body = {"purpose": "kiwi.cancel-new-store.v1", "approval": self.approval,
+                "issued_at": now, "expires_at": now + 120, **updates}
+        signature = (signer or self.signer).sign(canonical_bytes(body))
+        path = Path(self.directory.name) / (self.enrollment + ".cancel.json")
+        path.write_text(json.dumps({"cancellation": body, "signature": signature.hex()}))
+        return path
+
+    def cancel(self, changed=True):
+        self.assertEqual(cancel_opening(self.db_path, self.enrollment), {"status": "canceled", "changed": changed})
+
+    def test_cancel_before_poll_persists_without_notice_or_receipt(self):
+        self.notice()
+        with self.assertRaises(ConflictError):
+            cancel_opening(self.db_path, self.enrollment)
+        self.receipt()
+        self.cancel()
+        self.cancel(False)
+        for path in Path(self.directory.name).glob("*.json"):
+            path.unlink()
+        self.poll(409)
+        self.receipt()
+        self.poll(409)
+        with db_session(self.db_path) as conn:
+            self.assertIsNone(conn.execute("select 1 from runtime_bindings").fetchone())
+            self.assertIsNone(conn.execute("select 1 from audit_events where event='store_opening_approved'").fetchone())
+
+    def test_cancellation_requires_exact_issuer_consent_and_fresh_notice(self):
+        self.receipt()
+        grant = self.poll()
+        now = int(time.time())
+        for changes in [
+            {"signer": Ed25519PrivateKey.generate()}, {"purpose": self.approval["purpose"]},
+            {"issued_at": True}, {"expires_at": now}, {"expires_at": now + 500},
+            {"issued_at": now + 40}, {"extra": True},
+            *[{"approval": {**self.approval, key: value}} for key, value in [
+                ("account_id", self.approval["account_id"] + 1), ("app_id", "another-app"),
+                ("merchant_id", "other"), ("audience", "https://other.test"),
+                ("enrollment_id", "enr_other"), ("expires_at", self.approval["expires_at"] + 1),
+            ]],
+        ]:
+            with self.subTest(field=next(iter(changes))):
+                self.notice(**changes)
+                with self.assertRaises((ValidationError, ConflictError)):
+                    cancel_opening(self.db_path, self.enrollment)
+        self.assertEqual(self.poll()["grant"], grant["grant"])
+
+    def test_cancel_after_poll_can_outlive_consent_without_restoring_owner(self):
+        self.receipt()
+        grant = self.poll()
+        (Path(self.directory.name) / (self.enrollment + ".json")).unlink()
+        self.set_owner(active=False)
+        now = int(time.time()) + 190
+        with mock.patch("time.time", return_value=now):
+            self.notice()
+            self.cancel()
+            self.cancel(False)
+        self.set_owner()
+        self.poll(409)
+        self.bind(grant, expected_status=403)
+
+    def test_cancellation_during_remote_challenge_prevents_binding_commit(self):
+        self.receipt()
+        grant = self.poll()
+        self.notice()
+        self.bind(grant, cancel_during=True, expected_status=403)
+        self.bind(grant, expected_status=403)
+        with db_session(self.db_path) as conn:
+            self.assertIsNone(conn.execute("select 1 from runtime_bindings").fetchone())
+
+    def test_cancellation_rolls_back_with_audit_and_never_reopens_after_retry(self):
+        self.receipt()
+        grant = self.poll()
+        binding = self.bind(grant)
+        self.notice()
+        with mock.patch("kiwi_catalog.services.store_opening.append_catalog_audit", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                cancel_opening(self.db_path, self.enrollment)
+
+        def state():
+            with db_session(self.db_path) as conn:
+                return tuple(conn.execute(
+                    "select e.status, b.status, e.authorization_epoch from enrollments e "
+                    "join runtime_bindings b on b.binding_id=e.binding_id where e.enrollment_id=?",
+                    (self.enrollment,),
+                ).fetchone())
+
+        self.assertEqual(state(), ("bound", "active", grant["authorization_epoch"]))
+        self.cancel()
+        self.cancel(False)
+        self.assertEqual(state(), ("canceled", "revoked", grant["authorization_epoch"] + 1))
+        self.bind(grant, expected_status=403)
+        agent = grant["catalog_agent_id"]
+        fields = {"agent_id": agent, "binding_id": binding["binding_id"], "expected_revision": 0,
+                  "generation": 1, "card_digest": self.approval["card_digest"]}
+        publication = {**fields, "schema_version": "0.1.2", "wire_profile": "a2a-1.0", "agent_card": self.preview}
+        status, _ = _call(self.app, "POST", f"/v1/agents/{agent}/card-publications",
+                          {"publication": publication}, signature=_jws(self.private_pem, RUNTIME_ORIGIN, fields))
+        self.assertIn(status, (403, 409))
+        with db_session(self.db_path) as conn:
+            self.assertIsNone(conn.execute("select 1 from card_publications").fetchone())
+            self.assertEqual(conn.execute("select count(*) from audit_events where event='store_opening_canceled'").fetchone()[0], 1)
+
+    def test_cancellation_after_publication_leaves_active_store_untouched(self):
+        agent, binding = self.published_store()
+        self.notice()
+        with self.assertRaises(ConflictError):
+            cancel_opening(self.db_path, self.enrollment)
+        with db_session(self.db_path) as conn:
+            self.assertEqual(conn.execute("select status from runtime_bindings where binding_id=?", (binding,)).fetchone()[0], "active")
+            self.assertIsNotNone(conn.execute("select 1 from card_publications where catalog_agent_id=?", (agent,)).fetchone())
+            self.assertIsNone(conn.execute("select 1 from audit_events where event='store_opening_canceled'").fetchone())
 
     def test_verified_approval_is_scoped_and_idempotent(self):
         self.assertEqual(self.poll()["error"], "authorization_pending")
@@ -189,7 +305,7 @@ class StoreOpeningTests(EnrollmentFixture):
                          (self.enrollment,))
         self.assertNotIn("grant", self.poll(expected_status=409))
 
-    def bind(self, approval, *, suspend_during=False, expected_status=200):
+    def bind(self, approval, *, suspend_during=False, cancel_during=False, expected_status=200):
         agent = approval["catalog_agent_id"]
         path = f"/v1/agents/{agent}/runtime-bindings"
         body = {"enrollment_id": self.enrollment, "grant": approval["grant"], "binding": {
@@ -208,6 +324,8 @@ class StoreOpeningTests(EnrollmentFixture):
 
         def respond(url, payload, *, timeout):
             self.assertEqual(url, self.origin + "/.well-known/kiwi-binding-challenge")
+            if cancel_during:
+                self.cancel()
             if suspend_during:
                 self.set_owner(active=False)
             header = _b64url(json.dumps({"alg": "EdDSA", "kid": RUNTIME_ORIGIN}).encode())
@@ -221,7 +339,7 @@ class StoreOpeningTests(EnrollmentFixture):
         with mock.patch.object(ProfileFetcher, "post_json", side_effect=respond) as challenge:
             status, result = _call(self.app, "POST", path, body, signature=signature)
             self.assertEqual(status, expected_status, result)
-            self.assertEqual(challenge.call_count, int(suspend_during or expected_status == 200))
+            self.assertEqual(challenge.call_count, int(cancel_during or suspend_during or expected_status == 200))
         return result
 
     def test_freeze_during_challenge_stops_commit_and_restore_reuses_the_same_approval(self):
@@ -281,7 +399,7 @@ class StoreOpeningTests(EnrollmentFixture):
                                           (self.enrollment,)).fetchone()[0], "published")
             self.assertEqual(conn.execute("select count(*) from audit_events where event='store_opening_approved'").fetchone()[0], 1)
 
-    def published_store(self):
+    def staged_store(self):
         self.receipt()
         grant = self.poll()
         agent = grant["catalog_agent_id"]
@@ -296,6 +414,25 @@ class StoreOpeningTests(EnrollmentFixture):
         self.assertEqual(status, 200, response)
         activate = {"agent_id": agent, "binding_id": binding, "expected_revision": 0,
                     "card_revision": response["card_revision"]}
+        return agent, binding, activate
+
+    def test_cancel_after_card_staging_retains_history_but_stops_activation(self):
+        agent, binding, activate = self.staged_store()
+        self.notice()
+        self.cancel()
+        status, _ = _call(self.app, "POST", f"/v1/agents/{agent}/publish", activate,
+                          signature=_jws(self.private_pem, RUNTIME_ORIGIN, activate))
+        self.assertIn(status, (403, 409))
+        with db_session(self.db_path) as conn:
+            self.assertIsNone(conn.execute("select 1 from card_publications").fetchone())
+            self.assertEqual(conn.execute("select count(*) from agent_card_versions where catalog_agent_id=?",
+                                          (agent,)).fetchone()[0], 1)
+            self.assertEqual(conn.execute("select status from runtime_bindings where binding_id=?",
+                                          (binding,)).fetchone()[0], "revoked")
+
+    def published_store(self):
+        agent, binding, activate = self.staged_store()
+        path = f"/v1/agents/{agent}"
         status, response = _call(self.app, "POST", path + "/publish", activate,
                                  signature=_jws(self.private_pem, RUNTIME_ORIGIN, activate))
         self.assertEqual(status, 200, response)

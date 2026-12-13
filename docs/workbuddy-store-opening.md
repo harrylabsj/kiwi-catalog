@@ -64,3 +64,22 @@ python -m pytest -q tests/test_store_opening.py tests/test_enrollment_pairing.py
 文件含 `approval` 与 `signature` 两个字段。后者是对前者规范化字节的 Ed25519 签名，使用十六进制表示。许可的完整字段见 `services/store_opening.py` 及跨仓测试。用途固定为 `kiwi.open-new-store.v1`，绑定目标 Catalog、已验证账号、商家、应用、接入编号、HTTPS 来源、公钥指纹、运行代次、服务代次、名片摘要和授权动作。时效不超过 300 秒。签发方须自行从可信渠道确定这些事实，不能回签调用方任意提供的请求体。
 
 当前实现未新增公共接口和迁移表。业务授权与现有接入状态变更在同一事务完成。匹配失败不会消耗接入授权，后续仍参照现有设备签名与限流处理。
+
+## 首次公开前撤销开店许可
+
+店主可在可信签发方的受保护渠道撤回开店同意。当前只实现 Catalog 处理端和隔离测试，真实平台的本人确认、签发与投递仍须接入。该处理端不会撤回 Excel 选择、删除应用、使已公开店铺停业或变更历史商品。
+
+1. 签发方保留原始 `approval` 对象。将 `<enrollment_id>.cancel.json` 原子写入同一个受保护目录。外层仅含 `cancellation` 和 `signature`。签名使用原受信密钥对 `cancellation` 的规范化字节签名，编码与开店许可相同。撤销对象仅含下面四项。
+
+   | 字段 | 值 |
+   | --- | --- |
+   | `purpose` | `kiwi.cancel-new-store.v1` |
+   | `approval` | 原许可完整内容，含原目标、账号、应用和原始时间 |
+   | `issued_at` | 不早于原许可签发的 UTC 秒级整数时间戳 |
+   | `expires_at` | 最多 300 秒后失效 |
+
+2. 在 Catalog 受信进程内调用 `kiwi_catalog.services.store_opening.cancel_opening(db_path, enrollment_id)`。数据库须已存在且版本匹配。**只有调用提交成功才算撤销**。写文件、删除许可文件、关闭桌面会话均不代表撤销。这里没有目录监听器、公共 HTTP 接口或聊天工具。
+3. 首次轮询前同时核对原许可文件，避免认领未归属申请。授权后按原审计摘要核对，允许原许可已过期或已清理。失败时保留原状态。签发方应查询原申请，未核实前不能承诺撤销成功。超时可对同一原许可重签撤销通知。
+4. 提交在同一事务中取消申请、递增授权代次并记审计。若已绑定，只撤销该申请的原绑定并同步端点，保留已写入的名片草稿。成功返回 `status=canceled`。首次 `changed=true`，重复处理返回 `changed=false`。已经公开、人工配对、换绑冲突或其他不匹配按冲突处理。已公开店铺另走本人确认的暂停、撤回或断开流程。
+
+本地回归见 `tests/test_store_opening.py`。跨仓测试在 Kiwi 仓库执行 `node scripts/verify-store-journey.mjs --cancel-before-publish --restart --lost-deployment`。模拟签发只在测试临时目录中进行。客户端目前能确认名片未核实，不能仅凭通用失败提示认定开店许可已撤销。
