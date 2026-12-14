@@ -102,7 +102,8 @@ _PRIVATE_KEY_PATTERNS = (
 def _is_private_publication_key(key: str) -> bool:
     # snake/dotted/dashed and camel/PascalCase fields share word boundaries.
     # A word like tokenize/secretary is not a token/secret credential field.
-    words = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", str(key))
+    # Split HTTPServer at the boundary without rescanning an uppercase run.
+    words = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", str(key))
     words = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", words)
     parts = tuple(p for p in re.split(r"[^a-z0-9]+", words.lower()) if p)
     for pattern in _PRIVATE_KEY_PATTERNS:
