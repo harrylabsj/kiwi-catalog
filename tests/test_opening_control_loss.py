@@ -181,7 +181,9 @@ class ControlLossTests(unittest.TestCase):
         self.f.poll(409)
         # Suspending an account invalidates its prior session. A new login
         # restores the owner, not the installation's management authority.
-        login = self.f.client.post("/v1/accounts/login", json={"email": self.f.owner, "password": "strong-password-123"})
+        login = self.f.client.post(
+            "/v1/accounts/login", json={"email": self.f.owner, "password": "strong-password-123"}
+        )
         self.assertEqual(login.status_code, 200)
         self.assertEqual(self.f.opening_status(), "needs_review")
 
@@ -231,3 +233,78 @@ class ControlLossTests(unittest.TestCase):
             receive(self.db, canonical_bytes(document))
         self.assertEqual(self.f.scan(), {"next": 0, "issued": 1})
         self.assertEqual(self.f.opening_status(), "issued")
+
+    def delivery(self, document, expected):
+        from kiwi_catalog.scripts.opening_receipt import acknowledge_loss
+
+        result = acknowledge_loss(self.db, canonical_bytes(document))
+        self.assertEqual(result, {"status": expected, "delivery_digest": canonical_digest(document)})
+
+    def test_lost_delivery_response_survives_expiry_then_owner_withdrawal(self):
+        self.issue()
+        document = self.document()
+        self.delivery(document, "held")
+        with db_session(self.db) as conn:
+            before = [tuple(r) for r in conn.execute("select * from opening_audit order by rowid")]
+        with patch("time.time", return_value=document["control_loss"]["expires_at"] + 5):
+            self.delivery(document, "held")
+            self.delivery(self.document(), "already_held")
+            with self.assertRaises(ValidationError):
+                receive(self.db, canonical_bytes(document))
+        with db_session(self.db) as conn:
+            self.assertEqual(before, [tuple(r) for r in conn.execute("select * from opening_audit order by rowid")])
+        self.f.owner_post(self.f.opening + "/cancel", self.f.confirmation)
+        self.delivery(document, "owner_canceled")
+        self.assertEqual(self.f.opening_status(), "canceled")
+
+    def test_expiry_without_receipt_does_not_install_or_hold(self):
+        document = self.document()
+        with patch("time.time", return_value=document["control_loss"]["expires_at"]):
+            self.delivery(document, "recheck_required")
+        self.assertEqual(self.f.opening_status(), "awaiting_deployment")
+        self.issue()
+        with patch("time.time", return_value=document["control_loss"]["expires_at"]):
+            self.delivery(document, "recheck_required")
+        self.assertEqual(self.f.opening_status(), "issued")
+
+    def test_delivery_only_reports_published_without_changing_the_original(self):
+        self.issue()
+        agent, _, activate = self.f.staged_store(managed=True)
+        self.assertEqual(self.publish(agent, activate), 200)
+        document = self.document()
+        self.delivery(document, "published")
+        self.assertEqual(self.f.opening_status(), "published")
+        with db_session(self.db) as conn:
+            self.assertIsNone(
+                conn.execute("select 1 from opening_audit where event='installation_control_lost'").fetchone()
+            )
+
+    def test_ack_mode_never_registers_a_positive_receipt_or_accepts_a_changed_notice(self):
+        from kiwi_catalog.scripts.opening_receipt import acknowledge_loss
+
+        doc = self.document()
+        for item in (self.original, {**doc, "signature": "0" * 128}, {**doc, "extra": True}):
+            with self.assertRaises(ValidationError):
+                acknowledge_loss(self.db, canonical_bytes(item))
+        self.assertEqual(self.f.opening_status(), "awaiting_deployment")
+        self.delivery(doc, "held")
+        with self.assertRaises(ValidationError):
+            acknowledge_loss(self.db, canonical_bytes({**doc, "signature": "f" * 128}))
+        with db_session(self.db) as conn:
+            conn.execute("update opening_installations set app_id='mismatch'")
+        with self.assertRaises(ConflictError):
+            acknowledge_loss(self.db, canonical_bytes(doc))
+
+    def test_no_success_for_uncommitted_delivery(self):
+        import sqlite3
+
+        with db_session(self.db) as conn:
+            conn.execute(
+                "create trigger hold_failure before insert on opening_audit "
+                "when NEW.event='installation_control_lost' begin select raise(abort,'unavailable'); end"
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.delivery(self.document(), "held")
+        self.assertEqual(self.f.opening_status(), "awaiting_deployment")
+        with db_session(self.db) as conn:
+            self.assertIsNone(conn.execute("select 1 from opening_installations").fetchone())
