@@ -9,6 +9,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from threading import Event
@@ -99,6 +100,27 @@ class WorkerProcessTests(unittest.TestCase):
         self.assertEqual(self.shop.opening_status(),"issued")
         self.assertIn({"event":"opening_scan"},self.result(self.spawn("--once"),0))
         self.assertEqual(self.shop.poll()["merchant_id"],self.shop.merchant_id)
+
+    def test_worker_crash_after_external_signing_resumes_original_signed_bytes(self):
+        server = self.listen()
+        worker = self.spawn("--once")
+        client, original = self.read_proposal(server)
+        saved = self.shop.signer.sign(original).hex().encode() + b"\n"
+        worker.kill()
+        worker.wait(timeout=6)
+        client.close()
+        self.assertEqual(self.shop.poll()["error"], "authorization_pending")
+        self.assertTrue(self.shop.client.get(self.shop.center+self.shop.opening).json()["signing_pending"])
+        time.sleep(1.05)
+        resumed = self.spawn("--once")
+        second, retry = self.read_proposal(server)
+        self.assertTrue(retry == original, "new process drifted from the first request")
+        second.sendall(saved)
+        second.close()
+        self.assertIn({"event":"opening_scan","issued":1}, self.result(resumed,0))
+        self.assertNotIn("signing_pending", self.shop.client.get(self.shop.center+self.shop.opening).json())
+        self.assertEqual(self.shop.poll()["merchant_id"],self.shop.merchant_id)
+        self.assertIn({"event":"opening_scan"}, self.result(self.spawn("--once"),0))
 
     def test_owner_can_cancel_while_signer_process_is_waiting(self):
         server = self.listen()

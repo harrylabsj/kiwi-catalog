@@ -98,6 +98,7 @@ def _view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     evidence = conn.execute("select * from deployment_evidence where opening_id=?", (opening,)).fetchone()
     now = int(time.time())
     status = "awaiting_consent"
+    signing = False
     if row["canceled_at"] is not None:
         status = "canceled"
     elif consent and now >= consent["expires_at"] and (not evidence or evidence["consumed_at"] is None):
@@ -116,14 +117,18 @@ def _view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     elif consent:
         receipt = conn.execute("select expires_at from opening_installations where opening_id=?", (opening,)).fetchone()
         if receipt:
-            held = conn.execute("select 1 from opening_audit where opening_id=? "
-                                "and event='installation_needs_review'", (opening,)).fetchone()
-            status = "needs_review" if held else "awaiting_device"
+            events = {item[0] for item in conn.execute(
+                "select event from opening_audit where opening_id=? "
+                "and event in ('installation_needs_review','signing_requested')", (opening,),
+            )}
+            status = "needs_review" if "installation_needs_review" in events else "awaiting_device"
+            signing = "signing_requested" in events
             if receipt["expires_at"] <= now:
                 status = "expired"
         else:
             status = "awaiting_deployment"
     return {"__no_store__": True, "opening_id": opening, "intent_digest": row["intent_digest"], "status": status,
+            **({"signing_pending": True} if signing and status == "awaiting_device" else {}),
             "request_ref": canonical_digest(["kiwi.opening-request.v1", row["merchant_id"], row["request_id"]]),
             "profile": intent["profile"], "batch": intent.get("batch"), "actions": intent["actions"],
             "merchant_id": row["merchant_id"], "consent_expires_at": consent["expires_at"] if consent else None}
