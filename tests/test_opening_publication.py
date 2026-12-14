@@ -167,3 +167,58 @@ class PublicationControlTests(unittest.TestCase):
         self.assertEqual(self.counts(), (0, 0))
         self.assertEqual(self.roundtrip(self.f.host.sign)[0], 200)
         self.assertEqual(self.counts(), (1, 1))
+
+    def projection(self):
+        view = self.f.client.get(self.f.center + "/current")
+        self.assertEqual(view.status_code, 200)
+        for field in (
+            "deployment_id",
+            "app_id",
+            "runtime_origin",
+            "key_thumbprint",
+            "receipt_json",
+            "enrollment_id",
+            "signature",
+        ):
+            self.assertNotIn(field, view.json())
+        return view.json()
+
+    def test_deployment_reference_only_for_the_published_and_active_original_binding(self):
+        self.assertNotIn("deployment_ref", self.projection())
+        self.assertEqual(self.roundtrip(self.f.host.sign)[0], 200)
+        receipt = self.f.installation
+        expected = canonical_digest(
+            [
+                "kiwi.opening-deployment.v1",
+                receipt["opening_ref"],
+                receipt["app_id"],
+                receipt["runtime_origin"],
+                receipt["deployment_id"],
+                receipt["generation"],
+                receipt["service_epoch"],
+                receipt["artifact_digest"],
+            ]
+        )
+        self.assertEqual(self.projection()["deployment_ref"], expected)
+        with patch.dict(os.environ, {"KIWI_CATALOG_OPENING_HOST_PUBLIC_KEY_HEX": ""}):
+            self.assertNotIn("deployment_ref", self.projection())
+        for table, key, temp in (
+            ("runtime_bindings", "status", "paused"),
+            ("card_publications", "publication_state", "PAUSED"),
+            ("opening_installations", "deployment_id", "different"),
+            ("opening_installations", "signature", "f" * 128),
+            ("deployment_evidence", "deployment_id", "replacement"),
+        ):
+            with self.subTest(table=table, field=key):
+                with db_session(self.case.db) as conn:
+                    old = conn.execute(f"select {key} from {table}").fetchone()[0]
+                    conn.execute(f"update {table} set {key}=?", (temp,))
+                view = self.projection()
+                self.assertEqual(view["status"], "published")
+                self.assertNotIn("deployment_ref", view)
+                with db_session(self.case.db) as conn:
+                    conn.execute(f"update {table} set {key}=?", (old,))
+        self.assertEqual(self.projection()["deployment_ref"], expected)
+        with db_session(self.case.db) as conn:
+            conn.execute("delete from opening_audit where event='publication_control_verified'")
+        self.assertNotIn("deployment_ref", self.projection())
