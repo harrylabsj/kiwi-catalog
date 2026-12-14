@@ -229,6 +229,42 @@ class Migration011DomainUniqueTest(unittest.TestCase):
 
 
 class MigrationAtomicityTest(unittest.TestCase):
+    def test_opening_upgrade_from_v64_can_abort_and_resume_without_replacing_the_store(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            db = Path(root) / "store.sqlite"
+            schema = "select type, name, sql from sqlite_schema order by type, name"
+            merchant = "select * from catalog_agents where catalog_agent_id='cagt_original'"
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.row_factory = sqlite3.Row
+                with mock.patch.object(migrations_mod, "MIGRATIONS", [m for m in MIGRATIONS if m.version <= 64]):
+                    run_migrations(conn)
+                _insert_agent(conn, "cagt_original", "original.example")
+                self.assertEqual(schema_user_version(conn), 64)
+                before = [tuple(row) for row in conn.execute(schema)]
+                original = tuple(conn.execute(merchant).fetchone())
+
+            # Interrupt after both opening tables and indexes exist, before v66 is committed.
+            def interrupt(conn: sqlite3.Connection) -> None:
+                self.assertEqual(schema_user_version(conn), 65)
+                migrations_mod.migration_066_opening_installations(conn)
+                raise RuntimeError("interrupted opening upgrade")
+
+            interrupted = [Migration(66, m.name, interrupt) if m.version == 66 else m for m in MIGRATIONS]
+            with mock.patch.object(migrations_mod, "MIGRATIONS", interrupted):
+                with self.assertRaisesRegex(RuntimeError, "interrupted opening upgrade"):
+                    open_connection(db)
+            with closing(sqlite3.connect(db)) as conn:
+                self.assertEqual(schema_user_version(conn), 64)
+                self.assertEqual(conn.execute(schema).fetchall(), before)
+                self.assertEqual(conn.execute(merchant).fetchone(), original)
+            for migrate in (True, False):
+                with closing(open_connection(db, migrate=migrate)) as conn:
+                    self.assertEqual(schema_user_version(conn), migrations_mod.CURRENT_SCHEMA_VERSION)
+                    self.assertEqual(tuple(conn.execute(merchant).fetchone()), original)
+                    self.assertEqual(conn.execute("select count(*) from opening_intents").fetchone()[0], 0)
+                    self.assertEqual(conn.execute("select count(*) from opening_installations").fetchone()[0], 0)
+                    self.assertEqual(conn.execute("pragma foreign_key_check").fetchall(), [])
+
     def test_failed_migration_rolls_back_user_version_and_ddl(self) -> None:
         """审查 C-M4：迁移链 SAVEPOINT 原子——中途失败回滚 DDL 与 user_version。"""
         tmp = tempfile.mkdtemp()
