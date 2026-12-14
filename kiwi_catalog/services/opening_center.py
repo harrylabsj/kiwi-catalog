@@ -32,7 +32,9 @@ def require_new_store(conn: sqlite3.Connection, merchant: str, enrollment: str =
         "union all select 1 from commerce_listings where merchant_id=? "
         "union all select 1 from card_publications c join catalog_agents a using(catalog_agent_id) "
         "where a.merchant_id=? union all select 1 from enrollments where merchant_id=? "
-        "and enrollment_id<>? limit 1", (merchant, merchant, merchant, merchant, enrollment),
+        "and enrollment_id<>? union all select 1 from opening_installations s join opening_intents i "
+        "using(opening_id) where i.merchant_id=? and i.canceled_at is not null limit 1",
+        (merchant, merchant, merchant, merchant, enrollment, merchant),
     ).fetchone():
         raise ConflictError("resolve existing store or enrollment first")
 
@@ -112,7 +114,15 @@ def _view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
             status = ("issued" if now < json.loads(evidence["approval_json"])["expires_at"]
                       and now_iso() < enrollment["expires_at"] else "expired")
     elif consent:
-        status = "awaiting_deployment"
+        receipt = conn.execute("select expires_at from opening_installations where opening_id=?", (opening,)).fetchone()
+        if receipt:
+            held = conn.execute("select 1 from opening_audit where opening_id=? "
+                                "and event='installation_needs_review'", (opening,)).fetchone()
+            status = "needs_review" if held else "awaiting_device"
+            if receipt["expires_at"] <= now:
+                status = "expired"
+        else:
+            status = "awaiting_deployment"
     return {"__no_store__": True, "opening_id": opening, "intent_digest": row["intent_digest"], "status": status,
             "request_ref": canonical_digest(["kiwi.opening-request.v1", row["merchant_id"], row["request_id"]]),
             "profile": intent["profile"], "batch": intent.get("batch"), "actions": intent["actions"],

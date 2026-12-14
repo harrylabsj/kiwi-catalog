@@ -31,7 +31,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-CURRENT_SCHEMA_VERSION = 65
+CURRENT_SCHEMA_VERSION = 66
 
 
 @dataclass(frozen=True)
@@ -2218,6 +2218,15 @@ def migration_065_opening_center(conn: sqlite3.Connection) -> None:
         conn.execute(ddl)
 
 
+def migration_066_opening_installations(conn: sqlite3.Connection) -> None:
+    from kiwi_catalog.db.models import INSTALLATION_SCHEMA
+
+    for ddl in INSTALLATION_SCHEMA:
+        conn.execute(ddl)
+    conn.execute("create index if not exists opening_enrollment_match on enrollments"
+                 "(runtime_origin, key_thumbprint, created_at)")
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "agent_catalog", migration_001_agent_catalog),
     Migration(2, "agent_catalog_register_limits", migration_002_agent_catalog_register_limits),
@@ -2284,6 +2293,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(63, "buyer_entry", migration_063_buyer_entry),
     Migration(64, "merchant_launch", migration_064_merchant_launch),
     Migration(65, "opening_center", migration_065_opening_center),
+    Migration(66, "opening_installations", migration_066_opening_installations),
 )
 
 

@@ -1021,7 +1021,7 @@ def store_opening(db_path: str | Path, payload: dict[str, Any], operation: str,
     body = {key: val for key, val in payload.items() if not key.startswith("_")}
     with db_session(db_path) as conn:
         conn.execute("begin" if operation == "read" else "begin immediate")
-        account = accounts_service.resolve_session(conn, token)
+        account = accounts_service.resolve_session(conn, token, read_only=operation == "read")
         if not account or account["status"] != "active" or account["email_verified"] != 1 or not account["merchant_id"]:
             raise AuthError("verified merchant session required")
         return owner_operation(conn, account, operation, opening_id, body)

@@ -151,7 +151,14 @@ def approve_if_verified(conn: sqlite3.Connection, enrollment: sqlite3.Row) -> bo
 
     opening, proof = managed_approval(conn, enrollment["enrollment_id"])
     if not opening:
+        if conn.execute("select 1 from opening_installations where runtime_origin=? or key_thumbprint=?",
+                        (enrollment["runtime_origin"], enrollment["key_thumbprint"])).fetchone():
+            return False
         proof = _receipt(enrollment["enrollment_id"])
+        if proof and isinstance(proof.get("app_id"), str) and conn.execute(
+            "select 1 from opening_installations where app_id=?", (proof["app_id"],),
+        ).fetchone():
+            return False
         if proof and isinstance(proof.get("merchant_id"), str) and conn.execute(
             "select 1 from opening_intents where merchant_id=?", (proof["merchant_id"],),
         ).fetchone():

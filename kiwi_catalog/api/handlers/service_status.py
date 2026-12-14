@@ -98,7 +98,8 @@ def _catalog_history(conn: Any, merchant_id: str) -> bool:
         "select 1 from runtime_bindings where merchant_id=? "
         "union all select 1 from commerce_listings where merchant_id=? "
         "union all select 1 from card_publications c join catalog_agents a on a.catalog_agent_id=c.catalog_agent_id "
-        "where a.merchant_id=? limit 1", (merchant_id, merchant_id, merchant_id),
+        "where a.merchant_id=? union all select 1 from opening_installations s join opening_intents i "
+        "using(opening_id) where i.merchant_id=? limit 1", (merchant_id, merchant_id, merchant_id, merchant_id),
     ).fetchone() is not None
 
 
@@ -199,6 +200,7 @@ def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, An
                 "select i.opening_id,i.intent_digest from opening_intents i "
                 "join opening_consents c using(opening_id) left join deployment_evidence d using(opening_id) "
                 "where i.merchant_id=? and i.account_id=? and i.canceled_at is null and d.opening_id is null "
+                "and not exists (select 1 from opening_installations s where s.opening_id=i.opening_id) "
                 "and c.intent_digest=i.intent_digest and c.confirmed_at<=? and c.expires_at>?",
                 (merchant_id, identity["account_id"], int(time.time()), int(time.time())),
             ).fetchone()

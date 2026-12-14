@@ -74,8 +74,19 @@ OPENING_SCHEMA = [
     )""",
 ]
 
+INSTALLATION_SCHEMA = [
+    """create table if not exists opening_installations (
+        opening_id text primary key references opening_consents(opening_id),
+        opening_ref text not null unique, deployment_id text not null unique, app_id text not null unique,
+        runtime_origin text not null unique, key_thumbprint text not null unique,
+        receipt_json text not null, signature text not null, expires_at integer not null
+    )""",
+    """create index if not exists opening_installations_pending on opening_installations(expires_at, opening_id)""",
+]
+
 SCHEMA = [
     *OPENING_SCHEMA,
+    *INSTALLATION_SCHEMA,
     *LAUNCH_SCHEMA,
     """
 create table if not exists catalog_agents (

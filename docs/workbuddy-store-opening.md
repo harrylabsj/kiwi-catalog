@@ -8,7 +8,7 @@
 
 Catalog 在完成设备签名、时效和防重放检查后，读取受信服务提供的许可。只开放已有的绑定、名片发布和心跳权限，不授予运营、Excel 发布或支付权限。已有绑定、历史绑定或已发布商品需按原店处理。不能用开店重启已暂停或撤销的业务。
 
-## Catalog 授权中心（schema 65，本地候选）
+## Catalog 授权中心（schema 66，本地候选）
 
 WorkBuddy 提供会话、账号侧应用清单和托管能力，Catalog 保存本人同意并决定是否签发，Kiwi Merchant Runtime 负责接待和经营。公开资料属于目录，首批 Excel 留在本机，经营权限仍由原实例独立授予。首次公开后，店主走原店治理流程。
 
@@ -25,16 +25,37 @@ WorkBuddy 提供会话、账号侧应用清单和托管能力，Catalog 保存�
 
 私有门户扩展的 `/portal/openings/{opening_id}` 提供本人核对、确认、撤回与刷新。登录后只返回原申请。打开页面没有写入效果。批次保存带 `sha256:` 前缀的文件摘要与正整数行数。明确选择工作表时，`visible_sheet` 为 1 到 128 的整数，按原文件中可见标签的顺序从 1 开始，跳过隐藏表。工作表名、原文件、路径和单元格都留在设备。同一文件换成行数相同的其他工作表也会改变确认摘要。确认批次不授予商品写权限。
 
-`awaiting_consent` → `awaiting_deployment` → `issued` → `authorized` → `bound` → `published`。以原接入记录核对后续进度，`published` 仅表示首次名片已公开。遇到 `expired`、`canceled` 或 `needs_review` 停止自动办理。进度查询不交换设备凭据。
+`awaiting_consent` → `awaiting_deployment` → `awaiting_device` → `issued` → `authorized` → `bound` → `published`。以原接入记录核对后续进度，`published` 仅表示首次名片已公开。遇到 `expired`、`canceled` 或 `needs_review` 停止自动办理。进度查询不交换设备凭据。
 
 ### 原申请续办和私有签发
 
 - 店主会话读取的 `request_ref` 是规范化数组 `["kiwi.opening-request.v1", merchant_id, request_id]` 的 SHA-256。宿主按可信账号范围和稳定操作编号生成请求号。创建响应丢失后先读取 `current`，核对原请求、公开资料与批次，不将最新申请直接当作本次请求。返回给模型的状态不包含该引用、原编号或账号凭据。
-- 连接器的 `catalog_store_state=pending` 仍拦截新申请。仅同账号确认有效、尚未分配设备且无原店记录时，返回 `opening_ref`。取规范化数组 `["kiwi.opening-resume.v1", merchant_id, opening_id, intent_digest]` 的 SHA-256。可信宿主独立读取原单，核对引用、账号、有效期、店名与指定表格，再查完整账号下的原店。单独一个引用不能批准开店。
-- `services/opening_issuer.py` 的 `issue` 只供内部工作进程调用。独立适配器签署 `kiwi.workbuddy-deployment.v1`，覆盖账号与商家、申请及摘要、完整账号清单与历史店数量、应用与部署编号、控制权、安装状态、目标与运行制品摘要、设备、来源、公钥指纹、代次、名片及有效期。要求平台证据公钥 `KIWI_CATALOG_OPENING_HOST_PUBLIC_KEY_HEX` 与 Catalog 许可公钥 `KIWI_CATALOG_OPENING_PUBLIC_KEY_HEX` 不同，两个制品摘要均须匹配 `KIWI_CATALOG_OPENING_ARTIFACT_DIGEST`。未配置或校验失败不签发。
+- 连接器的 `catalog_store_state=pending` 仍拦截新申请。仅同账号确认有效、尚未登记安装回执或分配设备且无原店记录时，返回 `opening_ref`。取规范化数组 `["kiwi.opening-resume.v1", merchant_id, opening_id, intent_digest]` 的 SHA-256。可信宿主独立读取原单，核对引用、账号、有效期、店名与指定表格，再查完整账号下的原店。单独一个引用不能批准开店。
+- 兼容原 v1 直接签发时，`services/opening_issuer.py` 的 `issue` 只供内部工作进程调用。独立适配器签署 `kiwi.workbuddy-deployment.v1`，覆盖账号与商家、申请及摘要、完整账号清单与历史店数量、应用与部署编号、控制权、安装状态、目标与运行制品摘要、设备、来源、公钥指纹、代次、名片及有效期。要求平台证据公钥 `KIWI_CATALOG_OPENING_HOST_PUBLIC_KEY_HEX` 与 Catalog 许可公钥 `KIWI_CATALOG_OPENING_PUBLIC_KEY_HEX` 不同，两个制品摘要均须匹配 `KIWI_CATALOG_OPENING_ARTIFACT_DIGEST`。未配置或校验失败不签发。
 - 私钥只由隔离签名器持有。外层签名域为 `kiwi.catalog-opening.v1`，绑定申请、同意内容、证据摘要和原 v1 许可。许可不超过 300 秒且不超出同意和证据的剩余有效期。设备持钥轮询后，许可消费、原接入授权与审计同时提交。沿用原接入挑战与名片发布协议。
 - `opening_intents`、`opening_consents`、`deployment_evidence`、`opening_audit` 是增量表。证据仅保存摘要、关联编号与签名许可。首版未接正式凭据托管、真实平台回执投递和独立审计归档。已经进入中心的商家不会退回旧文件许可，旧配对和未迁入的文件演练单独验证。
 - 跨仓使用 Kiwi 的 `node scripts/verify-enrollment-cross-repo.mjs --opening-center`。验证使用临时测试签名器、模拟平台清单及本地程序目录。不能证明真实托管运行版本、平台身份或外网可达性。正式环境须在授权后单独验证。
+
+### 先核实原应用，再由 Catalog 匹配设备
+
+新增的 `kiwi_catalog.services.opening_installation` 只在可信服务进程中调用。部署侧不需要读取 Runtime 的设备请求，也不接收 Catalog 数据库账号编号、申请内部编号、设备码、接入编号、会话 Cookie 或许可私钥。没有新增用于提交回执或触发签发的公共 HTTP 接口。
+
+1. 平台适配器独立核查原账号下的完整应用清单、原应用控制权、部署完成状态、运行制品和从原应用观察到的公开名片。将签名的 `kiwi.workbuddy-installation.v1` 回执交给 `record_installation`。此步骤只保存验签通过的安装事实，不发接入凭据。重复投递完全相同的原回执只返回已记录，不延期。
+2. Catalog 依据 `merchant_id`、`opening_ref`、本人确认摘要和原账号反查唯一申请。受理后停止对连接器返回应用保留引用。门户显示 `awaiting_device`。本次安装已占用的应用编号、部署编号、来源和密钥不能再分配给其他申请。即使在设备到达前撤回，也必须保留已安装应用的历史，不把商家当成空店。
+3. 独立工作进程按页调用 `process_pending(db_path, sign=sign, after=cursor)`，默认每页 50 笔，单页上限 100 笔。返回的 `next` 为 0 表示本轮结束，下一轮重新从 0 查起。回执和设备可按任意顺序到达。每次签发前重新验签、核对已批准制品、有效期、店主、撤回状态和审计摘要。仅处理店主确认后同一来源和公钥指纹的唯一有效接入。候选有冲突时不按最新时间选取。没有候选时只等待。
+4. 匹配后继续核对应用资料版本、实际公钥、代次、端点及完整名片。授权签名同时覆盖原始安装证据摘要和最终唯一接入编号。首次签发与审计同时提交，后续轮询沿用持钥验证。签发进程无须浏览器授权会话，接收回执的进程不持有签发私钥。
+5. 已撤回、失效、未核验或存在冲突时不继续签发。异常时返回 `needs_review`，重新核对原记录。仍在有效期内、恢复原账号或修正签发配置后可重新扫描原单。授权过期后没有自动重新签发。正式的接收渠道、独立密钥托管、扫描任务与平台归属核验须按环境另外配置。
+
+| 签名字段 | 约束 |
+|---|---|
+| purpose、audience、merchant_id、opening_ref | 固定安装用途，目标 Catalog 的 HTTPS 来源，原商家与保留应用时的申请引用 |
+| app_id、deployment_id、runtime_origin | 独立核验的应用、唯一部署及 WorkBuddy 运行来源，不从链接推断应用编号 |
+| inventory_scope、inventory_complete、prior_stores | 账号级全量清单，排除本次保留应用后无原店 |
+| control_verified、installed、artifact_digest、running_digest | 平台核实管理权和安装状态，目标与运行摘要均匹配固定候选 |
+| key_thumbprint、card_digest、generation、service_epoch | 实测公开密钥及完整名片摘要，正整数部署和服务代次 |
+| issued_at、expires_at | Unix 秒，签发不早于本人确认，安装证明有效期至多 300 秒。开店许可不超出证明与同意的剩余窗口 |
+
+schema 66 新增 `opening_installations` 和匹配索引。保留 v65 原有申请和许可。安装表保存上述限定字段及签名，拒绝额外字段。独立签发器不可直接签署聊天文本、门户传来的任意内容或应用自报状态。原 v1 直接签发与文件许可不能覆盖已受理的安装。
 
 ## 新店等待许可时不进入旧配对流程
 
@@ -92,7 +113,7 @@ python -m pytest -q tests/test_store_opening.py tests/test_enrollment_pairing.py
 
 ### 带真实本机 Runtime 的原单演练
 
-在相邻 Kiwi 仓库构建后运行 `node scripts/verify-store-journey.mjs --catalog-center --preflight --named-worksheet --inline-receipt --recovery-proof --restart --lost-deployment --installed-runtime --lost-first-receipt`。该命令使用临时账号与模拟店主同意。加 `--browser-review` 时使用相邻私有门户扩展，由本机浏览器在一次性回环页面完成测试申请确认。独立测试撤回时去掉 `--lost-first-receipt`，改用 `--cancel-before-publish --lost-opening-decision`。全部使用本地测试数据和签名，不能用于真实商家。
+在相邻 Kiwi 仓库构建后运行 `node scripts/verify-store-journey.mjs --catalog-center --preflight --named-worksheet --inline-receipt --recovery-proof --restart --lost-deployment --installed-runtime --lost-first-receipt`。该命令使用临时账号与模拟店主同意。加 `--browser-review` 时使用相邻私有门户扩展，由本机浏览器在一次性回环页面完成测试申请确认。默认安装回执先到。独立测试设备先到及撤回时，去掉 `--lost-first-receipt`，改用 `--device-first --lost-catalog-review --cancel-before-publish --lost-opening-decision`。全部使用本地测试数据和签名，不能用于真实商家。
 
 ## 旧文件许可的私有接口
 

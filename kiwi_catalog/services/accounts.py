@@ -1059,7 +1059,7 @@ def create_session(conn: sqlite3.Connection, account_id: int) -> str:
 
 
 def resolve_session(
-    conn: sqlite3.Connection, session_token: str
+    conn: sqlite3.Connection, session_token: str, *, read_only: bool = False
 ) -> dict[str, Any] | None:
     """会话 → 账号（未过期）；过期/未知返回 None。"""
     if not session_token:
@@ -1072,6 +1072,8 @@ def resolve_session(
     if row is None:
         return None
     if str(row["expires_at"]) <= now_iso():
+        if read_only:
+            return None
         conn.execute(
             "delete from account_sessions where session_token_hash = ?",
             (token_digest(session_token),),
@@ -1089,11 +1091,16 @@ def resolve_session(
     # 封禁功能第一次被使用就会踩到。与 authenticate / require_publication_
     # capacity 同口径：非 active 即删会话并返回 None（与过期处理同分支）。
     if str(account.get("status") or "") != "active":
+        if read_only:
+            return None
         conn.execute(
             "delete from account_sessions where session_token_hash = ?",
             (token_digest(session_token),),
         )
         return None
+    # 状态快照不能升级为写事务。过期与停用仍拒绝，账号状态变更由触发器撤销会话。
+    if read_only:
+        return account
     # 注册即商家：会话解析时确保 merchant_id + 影子 merchants 行存在——存量
     # 账号懒回填（含已分配 merchant_id 但缺影子行的，admin dashboard 无需
     # 审批即可见）；ensure_merchant_id 幂等，已有 id 直接返回、只补影子行。
