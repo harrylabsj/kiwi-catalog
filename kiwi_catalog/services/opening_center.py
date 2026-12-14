@@ -56,10 +56,12 @@ def _intent(body: dict[str, Any], account: dict[str, Any]) -> dict[str, Any]:
         raise ValidationError("private information in opening profile")
     if "batch" in body:
         batch = body["batch"]
-        if (not isinstance(batch, dict) or set(batch) != {"digest", "rows"}
+        if (not isinstance(batch, dict) or not {"digest", "rows"} <= set(batch) <= {"digest", "rows", "visible_sheet"}
+                or ("visible_sheet" in batch and (type(batch["visible_sheet"]) is not int
+                                                 or not 1 <= batch["visible_sheet"] <= 128))
                 or not isinstance(batch["digest"], str) or not DIGEST.fullmatch(batch["digest"])
                 or type(batch["rows"]) is not int or not 0 < batch["rows"] <= 1048576):
-            raise ValidationError("expected file digest and row count only")
+            raise ValidationError("expected file digest, row count and optional visible worksheet number")
     return {"purpose": "kiwi.opening-intent.v1", "account_id": account["account_id"],
             "merchant_id": account["merchant_id"], "actions": list(ACTIONS), **body}
 
@@ -112,6 +114,7 @@ def _view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     elif consent:
         status = "awaiting_deployment"
     return {"__no_store__": True, "opening_id": opening, "intent_digest": row["intent_digest"], "status": status,
+            "request_ref": canonical_digest(["kiwi.opening-request.v1", row["merchant_id"], row["request_id"]]),
             "profile": intent["profile"], "batch": intent.get("batch"), "actions": intent["actions"],
             "merchant_id": row["merchant_id"], "consent_expires_at": consent["expires_at"] if consent else None}
 
