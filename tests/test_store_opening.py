@@ -995,3 +995,20 @@ class StoreOpeningTests(EnrollmentFixture):
         with self.assertRaisesRegex(ConflictError, "original application"):
             self.issue(opening_id=view["opening_id"], intent_digest=view["intent_digest"],
                        enrollment_id=self.enrollment, deployment_id="second-deployment", issued_at=int(time.time()))
+
+    def test_center_freezes_visible_sheet_without_disclosing_worksheet_names(self):
+        request = self.opening_request()
+        batch = request["batch"]
+        for invalid in (True, 0, -1, 129, "2", 1.5, None):
+            self.owner_post("", {**request, "batch": {**batch, "visible_sheet": invalid}}, 400)
+        self.owner_post("", {**request, "batch": {**batch, "worksheet": "private"}}, 400)
+        selected = {**request, "batch": {**batch, "visible_sheet": 2}}
+        original = self.owner_post("", selected)
+        self.assertEqual(original["batch"], selected["batch"])
+        self.assertEqual(original["request_ref"], canonical_digest([
+            "kiwi.opening-request.v1", self.merchant_id, request["request_id"],
+        ]))
+        self.assertNotIn("request_id", original)
+        self.owner_post("", {**request, "batch": {**batch, "visible_sheet": 1}}, 409)
+        self.owner_post("", request, 409)
+        self.assertEqual(self.client.get(self.center + "/current").json(), original)
