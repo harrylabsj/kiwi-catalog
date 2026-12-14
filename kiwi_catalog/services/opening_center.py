@@ -104,6 +104,50 @@ def _create(conn: sqlite3.Connection, account: dict[str, Any], body: dict[str, A
     return opening
 
 
+def _published_deployment(conn: sqlite3.Connection, row: sqlite3.Row, evidence: sqlite3.Row) -> str | None:
+    """Private comparison only. A published application URL does not identify the deployment."""
+    from kiwi_catalog.core.errors import PermissionDenied
+    from kiwi_catalog.services.enrollments import verify_opening_binding_owner
+    from kiwi_catalog.services.opening_installation import _validate
+
+    saved = conn.execute(
+        "select s.* from opening_installations s join opening_audit a using(opening_id) "
+        "where s.opening_id=? and a.event='installation_recorded' and a.digest=? "
+        "and exists(select 1 from opening_audit v where v.opening_id=s.opening_id "
+        "and v.event='publication_control_verified')",
+        (row["opening_id"], evidence["evidence_digest"]),
+    ).fetchone()
+    if not saved:
+        return None
+    binding = conn.execute(
+        "select b.* from runtime_bindings b join enrollments e using(binding_id,catalog_agent_id) "
+        "join card_publications c using(catalog_agent_id) where e.enrollment_id=? and e.status='published' "
+        "and b.merchant_id=? and b.status='active' and (b.expires_at='' or b.expires_at>?) "
+        "and c.publication_state='ACTIVE' and c.active_revision>0",
+        (evidence["enrollment_id"], row["merchant_id"], now_iso()),
+    ).fetchone()
+    if not binding:
+        return None
+    try:
+        receipt = json.loads(saved["receipt_json"])
+        _validate(receipt, saved["signature"])
+        verify_opening_binding_owner(conn, binding, account_id=row["account_id"])
+        if (canonical_digest(receipt) != evidence["evidence_digest"]
+                or receipt["deployment_id"] != evidence["deployment_id"]
+                or receipt["merchant_id"] != row["merchant_id"]
+                or receipt["opening_ref"] != canonical_digest(["kiwi.opening-resume.v1", row["merchant_id"],
+                                                              row["opening_id"], row["intent_digest"]])
+                or any(receipt[k] != saved[k] for k in ("app_id", "runtime_origin", "deployment_id", "key_thumbprint",
+                                                       "opening_ref", "expires_at"))
+                or any(receipt[k] != binding[k] for k in ("runtime_origin", "key_thumbprint", "service_epoch"))):
+            return None
+        return canonical_digest(["kiwi.opening-deployment.v1", receipt["opening_ref"], receipt["app_id"],
+                                 receipt["runtime_origin"], receipt["deployment_id"], receipt["generation"],
+                                 receipt["service_epoch"], receipt["artifact_digest"]])
+    except (ConflictError, PermissionDenied, ValidationError, ValueError, TypeError, KeyError, RecursionError):
+        return None
+
+
 def _view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     opening = row["opening_id"]
     intent = json.loads(row["intent_json"])
@@ -145,7 +189,9 @@ def _view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
                 status = "expired"
         else:
             status = "awaiting_deployment"
+    deployment = _published_deployment(conn, row, evidence) if status == "published" and evidence else None
     return {"__no_store__": True, "opening_id": opening, "intent_digest": row["intent_digest"], "status": status,
+            **({"deployment_ref": deployment} if deployment else {}),
             **({"control_review_required": True} if held else {}),
             **({"signing_pending": True} if signing and status == "awaiting_device" else {}),
             "request_ref": canonical_digest(["kiwi.opening-request.v1", row["merchant_id"], row["request_id"]]),
