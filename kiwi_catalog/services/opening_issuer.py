@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from kiwi_catalog.a2a.enrollment_canonical import canonical_bytes, canonical_digest
 from kiwi_catalog.core.errors import ConflictError, ValidationError
 from kiwi_catalog.db.session import now_iso, open_connection
-from kiwi_catalog.services.opening_center import ACTIONS, DIGEST, audit, require_new_store
+from kiwi_catalog.services.opening_center import ACTIONS, DIGEST, audit, control_lost, require_new_store
 from kiwi_catalog.services.store_opening import MAX_TTL, PURPOSE, _matches_target
 
 
@@ -178,6 +178,8 @@ def managed_approval(conn: sqlite3.Connection, enrollment: str) -> tuple[str, di
     if not row:
         return "", None
     opening = row["opening_id"]
+    if control_lost(conn, opening):
+        return opening, None
     if row["canceled_at"] is not None or row["consumed_at"] is not None or (row["expires_at"] or 0) <= time.time():
         return opening, None
     proof = json.loads(row["approval_json"])

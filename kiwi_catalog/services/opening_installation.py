@@ -23,7 +23,7 @@ from typing import Any, Literal
 from kiwi_catalog.a2a.enrollment_canonical import canonical_bytes, canonical_digest
 from kiwi_catalog.core.errors import ConflictError, ValidationError
 from kiwi_catalog.db.session import now_iso, open_connection
-from kiwi_catalog.services.opening_center import DIGEST, audit, require_new_store
+from kiwi_catalog.services.opening_center import DIGEST, audit, control_lost, require_new_store
 from kiwi_catalog.services.opening_issuer import _commit_approval, _prepare_approval, _verify
 from kiwi_catalog.services.verification_queue_ownership import acquire_worker_lock
 from kiwi_catalog.services.store_opening import MAX_TTL
@@ -63,13 +63,13 @@ def _validate(receipt: dict[str, Any], signature: str) -> None:
         raise ValidationError("invalid installation evidence")
 
 
-def _original(conn: sqlite3.Connection, receipt: dict[str, Any]) -> sqlite3.Row:
+def _original(conn: sqlite3.Connection, receipt: dict[str, Any], *, for_hold: bool = False) -> sqlite3.Row:
     row = conn.execute(
         "select i.*,c.confirmed_at,c.expires_at from opening_intents i join opening_consents c "
         "on c.opening_id=i.opening_id and c.intent_digest=i.intent_digest "
         "join merchant_accounts a on a.account_id=i.account_id and a.merchant_id=i.merchant_id "
-        "where i.merchant_id=? and i.canceled_at is null and a.status='active' and a.email_verified=1",
-        (receipt["merchant_id"],),
+        "where i.merchant_id=? and i.canceled_at is null and (? or (a.status='active' and a.email_verified=1))",
+        (receipt["merchant_id"], for_hold),
     ).fetchone()
     if (not row or canonical_digest(json.loads(row["intent_json"])) != row["intent_digest"]
             or canonical_digest(["kiwi.opening-resume.v1", row["merchant_id"], row["opening_id"],
@@ -79,13 +79,51 @@ def _original(conn: sqlite3.Connection, receipt: dict[str, Any]) -> sqlite3.Row:
     return row
 
 
-def record_installation(db_path: str | Path, receipt: dict[str, Any], signature: str) -> str:
+def _hold(conn: sqlite3.Connection, opening: str, receipt: dict[str, Any],
+          loss: dict[str, Any], signature: str) -> str:
+    """A signed negative observation cannot grant access, cancel consent or close a live store."""
+    host = os.environ.get("KIWI_CATALOG_OPENING_HOST_PUBLIC_KEY_HEX", "")
+    start, end = loss.get("issued_at"), loss.get("expires_at")
+    digest = canonical_digest(receipt)
+    if (type(start) is not int or type(end) is not int
+            or not receipt["issued_at"] <= start <= int(time.time()) < end <= start + MAX_TTL
+            or loss != {"purpose": "kiwi.workbuddy-installation-control-lost.v1", "audience": receipt["audience"],
+                         "receipt_digest": digest, "issued_at": start, "expires_at": end}
+            or not _verify(host, signature, loss)):
+        raise ValidationError("invalid control loss notice")
+    if not conn.execute(
+        "select 1 from opening_audit where opening_id=? and event='installation_recorded' and digest=?",
+        (opening, digest),
+    ).fetchone():
+        raise ConflictError("installation audit mismatch")
+    link = conn.execute(
+        "select d.evidence_digest,e.status,e.catalog_agent_id from deployment_evidence d "
+        "left join enrollments e using(enrollment_id) where d.opening_id=?", (opening,),
+    ).fetchone()
+    if link and (link["evidence_digest"] != digest
+                 or link["status"] not in {"ready_for_authorization", "authorized", "bound"}
+                 or conn.execute("select 1 from card_publications where catalog_agent_id=?",
+                                 (link["catalog_agent_id"],)).fetchone()):
+        raise ConflictError("first publication already completed or state changed")
+    if not control_lost(conn, opening):
+        audit(conn, opening, "installation_control_lost", canonical_digest(loss))
+    return "held"
+
+
+def record_installation(db_path: str | Path, receipt: dict[str, Any], signature: str, *,
+                        control_loss: dict[str, Any] | None = None, loss_signature: str = "") -> str:
     """Persist an independently verified receipt without issuing or polling a grant."""
     receipt = json.loads(canonical_bytes(receipt))
     _validate(receipt, signature)
+    if control_loss is not None:
+        if not isinstance(control_loss, dict):
+            raise ValidationError("invalid control loss notice")
+        control_loss = json.loads(canonical_bytes(control_loss))
+    elif loss_signature:
+        raise ValidationError("missing control loss notice")
     with closing(open_connection(db_path, migrate=False)) as conn, conn:
         conn.execute("begin immediate")
-        row = _original(conn, receipt)
+        row = _original(conn, receipt, for_hold=control_loss is not None)
         opening = row["opening_id"]
         encoded = canonical_bytes(receipt).decode()
         fields = (opening, receipt["deployment_id"], receipt["app_id"],
@@ -97,6 +135,10 @@ def record_installation(db_path: str | Path, receipt: dict[str, Any], signature:
         if prior:
             if prior["opening_id"] != opening or prior["receipt_json"] != encoded or prior["signature"] != signature:
                 raise ConflictError("installation already assigned")
+            if control_loss is not None:
+                return _hold(conn, opening, receipt, control_loss, loss_signature)
+            if control_lost(conn, opening):
+                raise ConflictError("installation held for review")
             return "recorded"
         if not receipt["issued_at"] <= int(time.time()) < min(receipt["expires_at"], row["expires_at"]):
             raise ValidationError("installation receipt expired or not yet valid")
@@ -113,6 +155,10 @@ def record_installation(db_path: str | Path, receipt: dict[str, Any], signature:
                      "key_thumbprint,opening_ref,receipt_json,signature,expires_at) values(?,?,?,?,?,?,?,?,?)",
                      (*fields, receipt["opening_ref"], encoded, signature, receipt["expires_at"]))
         audit(conn, opening, "installation_recorded", canonical_digest(receipt))
+        # A loss notification can overtake the original delivery. Reserve its
+        # exact installation and hold it in the same transaction, or neither.
+        if control_loss is not None:
+            return _hold(conn, opening, receipt, control_loss, loss_signature)
         return "recorded"
 
 
@@ -127,6 +173,8 @@ def _proposal(conn: sqlite3.Connection, opening_ref: str,
         raise ConflictError("no recorded installation")
     if saved["canceled_at"] is not None:
         return "canceled"
+    if control_lost(conn, saved["opening_id"]):
+        return "needs_review"
     try:
         receipt = json.loads(saved["receipt_json"])
     except (ValueError, RecursionError) as exc:
@@ -260,7 +308,8 @@ def process_pending(db_path: str | Path, *, sign: Callable[[bytes], bytes],
             "join opening_intents i using(opening_id) join opening_consents c using(opening_id) "
             "left join deployment_evidence d using(opening_id) "
             "where s.rowid>? and s.expires_at>? and c.expires_at>? and i.canceled_at is null "
-            "and d.opening_id is null order by s.rowid limit ?", (after, now, now, limit + 1),
+            "and not exists (select 1 from opening_audit a where a.opening_id=i.opening_id "
+            "and a.event='installation_control_lost') and d.opening_id is null order by s.rowid limit ?", (after, now, now, limit + 1),
         ).fetchall()
     report = {"next": rows[limit - 1]["position"] if len(rows) > limit else 0}
     for saved in rows[:limit]:
