@@ -202,6 +202,10 @@ def activate_card_publication(
         enrol = _enrollment_digest_guard(conn, agent_id, str(actor_payload.get("binding_id", "")),
                                          str(version["digest"]) if version else "",
                                          version["canonical_bytes"] if version else None)
+        if expected == 0 or (enrol is not None and enrol["status"] == "bound"):
+            from kiwi_catalog.services.opening_publication import check_first_publication
+
+            check_first_publication(conn, agent_id, actor_payload, revision, expected)
         result = activate_card(
             conn,
             catalog_agent_id=agent_id,

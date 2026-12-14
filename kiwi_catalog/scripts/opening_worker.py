@@ -11,21 +11,19 @@ import re
 import signal
 import socket
 import sqlite3
-import stat
 import sys
-import time
 from collections.abc import Callable
 from contextlib import ExitStack, closing
 from pathlib import Path
 from threading import Event
 from urllib.parse import urlsplit
 
-from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from kiwi_catalog.db.session import open_connection
 from kiwi_catalog.services.opening_center import DIGEST
-from kiwi_catalog.services.opening_installation import SignerUnavailable, process_pending
+from kiwi_catalog.services.opening_channel import channel_sign, check_directory, request_signature
+from kiwi_catalog.services.opening_installation import process_pending
 
 
 def _config() -> Ed25519PublicKey:
@@ -39,14 +37,6 @@ def _config() -> Ed25519PublicKey:
             or base != "https://" + parsed.netloc):
         raise ValueError("incomplete worker configuration")
     return Ed25519PublicKey.from_public_bytes(bytes.fromhex(issuer))
-
-
-def _check_directory(path: Path) -> None:
-    if not path.is_absolute() or path.parent.resolve(strict=True) != path.parent:
-        raise ValueError("absolute private socket directory required")
-    info = path.parent.stat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-        raise ValueError("invalid socket directory")
 
 
 def _private_channel(fd: int) -> socket.socket:
@@ -64,59 +54,6 @@ def _private_channel(fd: int) -> socket.socket:
     except Exception:
         channel.close()
         raise
-
-
-def _channel_sign(channel: socket.socket, key: Ed25519PublicKey, payload: bytes, stopped: Event,
-                  *, deadline: float | None = None) -> bytes:
-    if stopped.is_set():
-        raise SignerUnavailable
-    # No pipelining. A broken or timed-out channel is terminal: the
-    # supervisor must replace the pair so a late response cannot be reused.
-    if deadline is None:
-        deadline = time.monotonic() + 3.0
-    channel.settimeout(max(0.001, deadline - time.monotonic()))
-    channel.sendall(payload + b"\n")
-    reply = bytearray()
-    while len(reply) < 129:
-        left = deadline - time.monotonic()
-        if left <= 0:
-            raise TimeoutError("signer response timeout")
-        channel.settimeout(left)
-        if stopped.is_set():
-            raise SignerUnavailable
-        part = channel.recv(130 - len(reply))
-        if not part:
-            raise ConnectionError("signer disconnected")
-        reply.extend(part)
-        if reply == b"denied\n":
-            raise SignerUnavailable
-    if stopped.is_set():
-        raise SignerUnavailable
-    if not re.fullmatch(rb"[0-9a-f]{128}\n", reply):
-        raise ValueError("invalid signer response")
-    signature = bytes.fromhex(reply[:-1].decode("ascii"))
-    try:
-        key.verify(signature, payload)
-    except InvalidSignature as exc:
-        raise ValueError("unverified signer response") from exc
-    return signature
-
-
-def _sign(path: Path, key: Ed25519PublicKey, payload: bytes, stopped: Event) -> bytes:
-    # One connection per proposal, one bounded response. The private signing
-    # service receives only the canonical, domain-separated approval envelope.
-    try:
-        _check_directory(path)
-        info = path.lstat()
-        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid() or stopped.is_set():
-            raise SignerUnavailable
-        deadline = time.monotonic() + 3.0
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.settimeout(3.0)
-            client.connect(os.fspath(path))
-            return _channel_sign(client, key, payload, stopped, deadline=deadline)
-    except (OSError, ValueError) as exc:
-        raise SignerUnavailable from exc
 
 
 def _emit(event: str, **counts: int) -> None:
@@ -176,7 +113,7 @@ def main() -> int:
             raise ValueError("invalid scan bounds")
         key = _config()
         if args.signer_socket is not None:
-            _check_directory(args.signer_socket)
+            check_directory(args.signer_socket)
         db = args.db.resolve(strict=True)
         with closing(open_connection(db, migrate=False)):
             pass
@@ -196,8 +133,8 @@ def main() -> int:
 
             def sign(data: bytes) -> bytes:
                 if channel is not None:
-                    return _channel_sign(channel, key, data, stopped)
-                return _sign(args.signer_socket, key, data, stopped)
+                    return channel_sign(channel, key, data, stopped)
+                return request_signature(args.signer_socket, key, data, stopped)
 
             _emit("opening_worker_ready")
             return run(db, sign=sign, stopped=stopped, interval=args.interval,
