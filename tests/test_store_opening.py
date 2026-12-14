@@ -681,6 +681,53 @@ class StoreOpeningTests(EnrollmentFixture):
             return self.owner_post(self.opening + "/confirm", self.confirmation)
         return view
 
+    def test_paused_intake_preserves_existing_consent_and_withdrawal(self):
+        with mock.patch.dict(os.environ, {"KIWI_CATALOG_OPENING_INTAKE_PAUSED": "1"}):
+            self.owner_post("", self.opening_request(), 409)
+            self.assertEqual(self.client.get(self.center + "/current").status_code, 404)
+            with db_session(self.db_path) as conn:
+                for table in ("opening_intents", "opening_consents", "opening_audit"):
+                    self.assertEqual(conn.execute(f"select count(*) from {table}").fetchone()[0], 0)
+
+        first = self.start_opening(False)
+        with mock.patch.dict(os.environ, {"KIWI_CATALOG_OPENING_INTAKE_PAUSED": "1"}):
+            self.assertEqual(self.owner_post("", self.opening_request()), first)
+            self.owner_post("", {**self.opening_request(), "batch": {"digest": "sha256:" + "f" * 64, "rows": 1}}, 409)
+            self.owner_post(self.opening + "/confirm", self.confirmation, 409)
+            self.assertEqual(self.client.get(self.center + self.opening).json(), first)
+            with db_session(self.db_path) as conn:
+                self.assertEqual(conn.execute("select count(*) from opening_consents").fetchone()[0], 0)
+                self.assertEqual(conn.execute("select count(*) from opening_audit").fetchone()[0], 1)
+
+        with mock.patch.dict(os.environ, {"KIWI_CATALOG_OPENING_INTAKE_PAUSED": "0"}):
+            confirmed = self.owner_post(self.opening + "/confirm", self.confirmation)
+        self.assertEqual(confirmed["status"], "awaiting_deployment")
+        with mock.patch.dict(os.environ, {"KIWI_CATALOG_OPENING_INTAKE_PAUSED": "1"}):
+            self.assertEqual(self.owner_post("", self.opening_request()), confirmed)
+            self.assertEqual(self.owner_post(self.opening + "/confirm", self.confirmation), confirmed)
+            self.assertEqual(self.client.get(self.center + "/current").json(), confirmed)
+            self.assertEqual(self.owner_post(self.opening + "/cancel", self.confirmation)["status"], "canceled")
+            self.owner_post("", {**self.opening_request(), "request_id": "test-request-00002"}, 409)
+            with db_session(self.db_path) as conn:
+                self.assertEqual(conn.execute("select count(*) from opening_audit").fetchone()[0], 3)
+
+    def test_pausing_intake_does_not_abandon_a_confirmed_installation(self):
+        self.prepare_installation()
+        with mock.patch.dict(os.environ, {"KIWI_CATALOG_OPENING_INTAKE_PAUSED": "1"}):
+            self.assertEqual(self.deliver(), "recorded")
+            self.assertEqual(self.scan(), {"next": 0, "issued": 1})
+            self.assertEqual(self.scan(), {"next": 0})
+            self.assertEqual(self.opening_status(), "issued")
+            self.assertEqual(self.owner_post(self.opening + "/cancel", self.confirmation)["status"], "canceled")
+            self.assertNotIn("grant", self.poll(expected_status=409))
+
+    def test_invalid_intake_setting_rejects_new_confirmation_but_keeps_owner_cancel(self):
+        self.start_opening(False)
+        with mock.patch.dict(os.environ, {"KIWI_CATALOG_OPENING_INTAKE_PAUSED": "unexpected"}):
+            self.owner_post(self.opening + "/confirm", self.confirmation, 409)
+            self.assertEqual(self.owner_post(self.opening + "/cancel", self.confirmation)["status"], "canceled")
+            self.owner_post("", {**self.opening_request(), "request_id": "test-request-00002"}, 409)
+
     def test_opening_resumes_exact_request_and_prevents_parallel_shop(self):
         first = self.start_opening(False)
         self.assertEqual(first["status"], "awaiting_consent")
@@ -853,6 +900,9 @@ class StoreOpeningTests(EnrollmentFixture):
             self.assertIn(_call_full(app, "POST", path + "/confirm",
                                      {**self.confirmation, "_cookie": owner[1].decode()},
                                      extra_headers=[origin])[0], (400, 401, 403))
+        with mock.patch.dict(os.environ, {"KIWI_CATALOG_OPENING_INTAKE_PAUSED": "1"}):
+            self.assertEqual(_call_full(fallback, "POST", path + "/confirm", self.confirmation,
+                                        extra_headers=[owner, origin])[0], 409)
         self.assertEqual(self.opening_status(), "awaiting_consent")
         self.assertEqual(_call_full(fallback, "POST", path + "/confirm", self.confirmation,
                                     extra_headers=[owner, origin])[0], 200)

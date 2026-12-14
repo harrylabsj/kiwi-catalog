@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -81,6 +82,12 @@ def _intent(body: dict[str, Any], account: dict[str, Any]) -> dict[str, Any]:
             "merchant_id": account["merchant_id"], "actions": list(ACTIONS), **body}
 
 
+def _require_intake() -> None:
+    """Hold only new requests and first consents during a staged rollout or rollback."""
+    if os.environ.get("KIWI_CATALOG_OPENING_INTAKE_PAUSED", "0") != "0":
+        raise ConflictError("new store opening intake paused")
+
+
 def _create(conn: sqlite3.Connection, account: dict[str, Any], body: dict[str, Any]) -> str:
     intent = _intent(body, account)
     digest = canonical_digest(intent)
@@ -94,6 +101,7 @@ def _create(conn: sqlite3.Connection, account: dict[str, Any], body: dict[str, A
     if conn.execute("select 1 from opening_intents where merchant_id=? and canceled_at is null",
                     (merchant,)).fetchone():
         raise ConflictError("resume existing opening")
+    _require_intake()
     require_new_store(conn, merchant)
     opening = "opn_" + secrets.token_urlsafe(24)
     conn.execute("insert into opening_intents(opening_id,merchant_id,account_id,request_id,intent_json,"
@@ -217,6 +225,7 @@ def owner_operation(conn: sqlite3.Connection, account: dict[str, Any], operation
         if view["status"] in ("canceled", "expired", "needs_review"):
             raise ConflictError("opening cannot be confirmed")
         if view["status"] == "awaiting_consent":
+            _require_intake()
             require_new_store(conn, row["merchant_id"])
             now = int(time.time())
             conn.execute("insert into opening_consents(opening_id,intent_digest,confirmed_at,expires_at) "
