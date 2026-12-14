@@ -184,6 +184,11 @@ def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, An
         recovery_hint: dict[str, Any] = {}
         verified = account["status"] == "active" and account["email_verified"] == 1 and bool(merchant_id)
         continuation: dict[str, str] = {}
+        if verified and conn.execute(
+            "select 1 from opening_intents i join opening_audit a using(opening_id) "
+            "where i.merchant_id=? and i.canceled_at is null and a.event='installation_control_lost'", (merchant_id,),
+        ).fetchone():
+            verified = False
         if not verified:
             store_state = "unverified"
         elif len(candidates) > 1:

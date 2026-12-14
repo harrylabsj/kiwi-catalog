@@ -28,6 +28,14 @@ def receive(db: Path, data: bytes) -> str:
     if not 0 < len(data) <= MAX_DOCUMENT:
         raise ValidationError("invalid receipt size")
     document = json.loads(data.decode("utf-8"), object_pairs_hook=_strict_object)
+    if isinstance(document, dict) and set(document) == {"installation", "control_loss", "signature"}:
+        original = document["installation"]
+        if (not isinstance(original, dict) or set(original) != {"receipt", "signature"}
+                or not isinstance(original["receipt"], dict) or not isinstance(original["signature"], str)
+                or not isinstance(document["control_loss"], dict) or not isinstance(document["signature"], str)):
+            raise ValidationError("invalid control loss notice")
+        return record_installation(db, original["receipt"], original["signature"],
+                                   control_loss=document["control_loss"], loss_signature=document["signature"])
     if (not isinstance(document, dict) or set(document) != {"receipt", "signature"}
             or not isinstance(document["receipt"], dict) or not isinstance(document["signature"], str)):
         raise ValidationError("invalid receipt format")
@@ -47,7 +55,7 @@ def main() -> int:
     except (OSError, RuntimeError, sqlite3.Error):
         status = "unavailable"
     print(json.dumps({"status":status}, separators=(",", ":")))
-    if status == "recorded":
+    if status in ("recorded", "held"):
         return 0
     return 1 if status == "unavailable" else 2
 

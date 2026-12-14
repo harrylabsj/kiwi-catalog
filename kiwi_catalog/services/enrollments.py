@@ -107,6 +107,10 @@ def current_enrollment_grant(
     conn: sqlite3.Connection, row: sqlite3.Row, *, card: Any = None, account_id: int | None = None,
 ) -> str | None:
     """Check the same owner again after asynchronous steps, without rereading an expired receipt."""
+    from kiwi_catalog.services.opening_center import enrollment_held
+
+    if row["status"] != "published" and enrollment_held(conn, row["enrollment_id"]):
+        return None
     seed = _stable_grant(str(row["enrollment_id"]), str(row["device_code_hash"]))
     stored = str(row["grant_hash"])
     if hmac.compare_digest(_hash(seed), stored):
@@ -486,7 +490,14 @@ def opening_status(conn: sqlite3.Connection, enrollment_id: str, signature: str)
         ).fetchone():
             result = "canceled"
     elif row["status"] == "ready_for_authorization" and row["expires_at"] > now_iso():
-        result = "pending"
+        # The host may have reported lost control before the device was
+        # assigned. Do not disclose an owner or claim a merchant decision.
+        if not conn.execute(
+            "select 1 from opening_installations s join opening_audit a using(opening_id) "
+            "where s.runtime_origin=? and s.key_thumbprint=? and a.event='installation_control_lost'",
+            (row["runtime_origin"], row["key_thumbprint"]),
+        ).fetchone():
+            result = "pending"
     elif (row["status"] in {"authorized", "bound"} and current_enrollment_grant(conn, row) is not None
           and conn.execute(
               "select 1 from audit_events where event='store_opening_approved' "

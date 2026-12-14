@@ -26,6 +26,19 @@ def audit(conn: sqlite3.Connection, opening: str, event: str, digest: str) -> No
                  (opening, event, int(time.time()), digest))
 
 
+def control_lost(conn: sqlite3.Connection, opening: str) -> bool:
+    return conn.execute(
+        "select 1 from opening_audit where opening_id=? and event='installation_control_lost'", (opening,),
+    ).fetchone() is not None
+
+
+def enrollment_held(conn: sqlite3.Connection, enrollment: str) -> bool:
+    return conn.execute(
+        "select 1 from deployment_evidence d join opening_audit a using(opening_id) "
+        "where d.enrollment_id=? and a.event='installation_control_lost'", (enrollment,),
+    ).fetchone() is not None
+
+
 def require_new_store(conn: sqlite3.Connection, merchant: str, enrollment: str = "") -> None:
     if conn.execute(
         "select 1 from runtime_bindings where merchant_id=? "
@@ -99,8 +112,13 @@ def _view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     now = int(time.time())
     status = "awaiting_consent"
     signing = False
+    held = False
     if row["canceled_at"] is not None:
         status = "canceled"
+    elif control_lost(conn, opening):
+        # A platform hold does not record or imply an owner withdrawal.
+        held = True
+        status = "needs_review"
     elif consent and now >= consent["expires_at"] and (not evidence or evidence["consumed_at"] is None):
         status = "expired"
     elif evidence:
@@ -128,6 +146,7 @@ def _view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         else:
             status = "awaiting_deployment"
     return {"__no_store__": True, "opening_id": opening, "intent_digest": row["intent_digest"], "status": status,
+            **({"control_review_required": True} if held else {}),
             **({"signing_pending": True} if signing and status == "awaiting_device" else {}),
             "request_ref": canonical_digest(["kiwi.opening-request.v1", row["merchant_id"], row["request_id"]]),
             "profile": intent["profile"], "batch": intent.get("batch"), "actions": intent["actions"],
