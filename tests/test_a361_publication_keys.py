@@ -25,6 +25,13 @@ class PublicationKeyBoundaryTest(unittest.TestCase):
         }
         self.assertEqual(scan_publication_leaks(value), [])
 
+    def test_acronym_boundaries_preserve_the_full_field_path(self):
+        for prefix in ("HTTP", "clientID", "A" * 4096):
+            with self.subTest(prefix_length=len(prefix)):
+                key = prefix + "Token"
+                self.assertEqual(scan_publication_leaks({"nested": {key: False}}), ["nested." + key])
+                self.assertEqual(scan_publication_leaks({prefix + "Tokenizer": False}), [])
+
     def test_sensitive_words_and_known_compounds_reject_even_non_string_values(self):
         for key in (
             "owner_token",
