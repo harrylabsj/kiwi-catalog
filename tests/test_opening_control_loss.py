@@ -207,7 +207,9 @@ class ControlLossTests(unittest.TestCase):
     def test_no_change_after_first_publication(self):
         self.issue()
         agent, _, activate = self.f.staged_store(managed=True)
-        self.assertEqual(self.publish(agent, activate), 200)
+        with patch("kiwi_catalog.services.opening_publication.request_signature",
+                   side_effect=lambda path, key, data, stopped: self.f.host.sign(data)):
+            self.assertEqual(self.publish(agent, activate), 200)
         with self.assertRaises(ConflictError):
             receive(self.db, canonical_bytes(self.document()))
         self.assertEqual(self.f.opening_status(), "published")
@@ -270,7 +272,9 @@ class ControlLossTests(unittest.TestCase):
     def test_delivery_only_reports_published_without_changing_the_original(self):
         self.issue()
         agent, _, activate = self.f.staged_store(managed=True)
-        self.assertEqual(self.publish(agent, activate), 200)
+        with patch("kiwi_catalog.services.opening_publication.request_signature",
+                   side_effect=lambda path, key, data, stopped: self.f.host.sign(data)):
+            self.assertEqual(self.publish(agent, activate), 200)
         document = self.document()
         self.delivery(document, "published")
         self.assertEqual(self.f.opening_status(), "published")
