@@ -939,12 +939,12 @@ class StoreOpeningTests(EnrollmentFixture):
         self._create_legacy_binding()
         with db_session(self.db_path) as conn:
             before = tuple(conn.execute("select * from runtime_bindings").fetchone())
-            for table in ("deployment_evidence", "opening_consents", "opening_audit", "opening_intents"):
+            for table in ("opening_installations", "deployment_evidence", "opening_consents", "opening_audit", "opening_intents"):
                 conn.execute("drop table " + table)
             conn.execute("pragma user_version=64")
             for _ in range(2):
                 run_migrations(conn)
-                self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 65)
+                self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 66)
                 self.assertEqual(tuple(conn.execute("select * from runtime_bindings").fetchone()), before)
                 self.assertEqual(conn.execute("select count(*) from opening_intents").fetchone()[0], 0)
 
@@ -1012,3 +1012,223 @@ class StoreOpeningTests(EnrollmentFixture):
         self.owner_post("", {**request, "batch": {**batch, "visible_sheet": 1}}, 409)
         self.owner_post("", request, 409)
         self.assertEqual(self.client.get(self.center + "/current").json(), original)
+
+    def prepare_installation(self):
+        self.prepare_worker()
+        self.installation = {k: v for k, v in self.evidence.items()
+                             if k not in {"account_id", "opening_id", "enrollment_id", "intent_digest"}}
+        self.installation["purpose"] = "kiwi.workbuddy-installation.v1"
+        self.installation["opening_ref"] = canonical_digest([
+            "kiwi.opening-resume.v1", self.merchant_id, self.opening[1:], self.confirmation["intent_digest"],
+        ])
+        # The original unit fixture creates a sample device before registration.
+        # Put its timestamp after the protected consent, as in real bootstrapping.
+        with db_session(self.db_path) as conn:
+            conn.execute("update enrollments set created_at=? where enrollment_id=?",
+                         (datetime.fromtimestamp(self.evidence["issued_at"], UTC).isoformat(), self.enrollment))
+
+    def deliver(self, signer=None, **changes):
+        from kiwi_catalog.services.opening_installation import record_installation
+
+        body = {**self.installation, **changes}
+        signature = (signer or self.host).sign(canonical_bytes(body)).hex()
+        return record_installation(self.db_path, body, signature)
+
+    def scan(self, sign=None, **kwargs):
+        from kiwi_catalog.services.opening_installation import process_pending
+
+        return process_pending(self.db_path, sign=sign or self.signer.sign, **kwargs)
+
+    def test_installation_first_matches_after_new_device_and_replay_without_caller_device_id(self):
+        self.prepare_installation()
+        with db_session(self.db_path) as conn:
+            conn.execute("delete from enrollments where enrollment_id=?", (self.enrollment,))
+        self.assertEqual(self.deliver(), "recorded")
+        self.assertEqual(self.deliver(), "recorded")
+        self.assertEqual(self.opening_status(), "awaiting_device")
+        self.assertEqual(self.scan(), {"next": 0, "awaiting_device": 1})
+        self.device, self.digest = self._insert_enrollment(enrollment_id=self.enrollment, status="ready_for_authorization")
+        self.store_preview(self.signature, **self.preview)
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+        self.assertEqual(self.scan(), {"next": 0, "issued": 1})
+        self.assertEqual(self.scan(), {"next": 0})
+        grant = self.poll()
+        self.assertEqual(grant["merchant_id"], self.merchant_id)
+        self.assertEqual(self.poll()["grant"], grant["grant"])
+        self.bind(grant)
+        self.assertEqual(self.deliver(), "recorded")
+        self.assertEqual(self.opening_status(), "bound")
+        with db_session(self.db_path) as conn:
+            saved = conn.execute("select receipt_json from opening_installations").fetchone()[0]
+            for key in ("enrollment_id", "account_id", "opening_id", "intent_digest", "device_code", "password"):
+                self.assertNotIn(key, json.loads(saved))
+            self.assertEqual([x[0] for x in conn.execute("select event from opening_audit order by rowid")],
+                             ["created","confirmed","installation_recorded","verified","issued","consumed"])
+
+    def test_installation_rejects_wrong_reservation_scope_artifact_and_extra_identifiers(self):
+        self.prepare_installation()
+        for update in ({"merchant_id":"another"}, {"opening_ref":"sha256:"+"f"*64}, {"app_id":""},
+                       {"inventory_complete":False}, {"prior_stores":False}, {"prior_stores":1},
+                       {"control_verified":False}, {"installed":False}, {"inventory_scope":"task"},
+                       {"running_digest":"sha256:"+"f"*64}, {"runtime_origin":self.origin+"/other"},
+                       {"audience":"https://wrong.test"}, {"enrollment_id":self.enrollment},
+                       {"account_id":self.approval["account_id"]}, {"access_token":"private"},
+                       {"generation":True}, {"expires_at":int(time.time())+301},
+                       {"issued_at":int(time.time())+10}, {"purpose":"kiwi.workbuddy-deployment.v1"}):
+            with self.subTest(fields=list(update)), self.assertRaises((ConflictError, ValidationError)):
+                self.deliver(**update)
+        with self.assertRaises(ValidationError):
+            self.deliver(self.signer)
+        self.assertEqual(self.scan(), {"next":0})
+        self.assertEqual(self.opening_status(), "awaiting_deployment")
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+
+    def test_installation_cannot_be_replaced_or_bypassed_by_legacy_issuer(self):
+        self.prepare_installation()
+        self.deliver()
+        for update in ({"deployment_id":"other"}, {"app_id":"other"}, {"runtime_origin":"https://b.app.workbuddy.host"},
+                       {"key_thumbprint":"sha256:"+"a"*64}, {"expires_at":self.evidence["expires_at"]+1}):
+            with self.subTest(fields=list(update)), self.assertRaises(ConflictError):
+                self.deliver(**update)
+        with self.assertRaises(ConflictError):
+            self.issue()
+        self.receipt()
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+        self.assertEqual(self.scan(), {"next":0,"issued":1})
+
+    def test_installation_canceled_before_grant_cannot_be_reused_or_recreated(self):
+        self.prepare_installation()
+        self.deliver()
+        self.owner_post(self.opening+"/cancel", self.confirmation)
+        self.assertEqual(self.scan(), {"next":0})
+        with self.assertRaises(ConflictError):
+            self.deliver()
+        self.receipt()
+        self.assertEqual(self.poll()["error"],"authorization_pending")
+        self.assertEqual(self.opening_status(), "canceled")
+        self.owner_post("", {**self.opening_request(),"request_id":"new-request-99999"},409)
+
+    def test_installation_two_live_candidates_and_old_attempts_never_choose_latest(self):
+        self.prepare_installation()
+        self.deliver()
+        with db_session(self.db_path) as conn:
+            cols = [r[1] for r in conn.execute("pragma table_info(enrollments)")]
+            original = dict(conn.execute("select * from enrollments where enrollment_id=?", (self.enrollment,)).fetchone())
+            original.update(enrollment_id="enr_other",user_code="ABCD1234",device_code_hash="other")
+            conn.execute("insert into enrollments("+",".join(cols)+") values("+",".join("?" for _ in cols)+")",
+                         [original[c] for c in cols])
+        self.assertEqual(self.scan(), {"next":0,"needs_review":1})
+        self.assertEqual(self.opening_status(), "needs_review")
+        with db_session(self.db_path) as conn:
+            conn.execute("update enrollments set status='canceled' where enrollment_id='enr_other'")
+        self.assertEqual(self.scan(), {"next":0,"needs_review":1})
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+
+    def test_installation_key_rotation_expiry_account_changes_and_failed_commit_stop_worker(self):
+        self.prepare_installation()
+        self.deliver()
+        self.set_owner(active=False)
+        self.assertEqual(self.scan(), {"next":0,"needs_review":1})
+        self.set_owner()
+        self.assertEqual(self.client.get(self.center+self.opening).status_code,403)
+        login = self.client.post("/v1/accounts/login", json={"email":self.owner,"password":"strong-password-123"})
+        self.assertEqual(login.status_code,200)
+        for setting in ("KIWI_CATALOG_OPENING_HOST_PUBLIC_KEY_HEX", "KIWI_CATALOG_OPENING_PUBLIC_KEY_HEX",
+                        "KIWI_CATALOG_OPENING_ARTIFACT_DIGEST"):
+            with mock.patch.dict(os.environ, {setting:""}):
+                self.assertEqual(self.scan(), {"next":0,"needs_review":1})
+        with mock.patch("time.time", return_value=self.installation["expires_at"]):
+            self.assertEqual(self.opening_status(), "expired")
+            self.assertEqual(self.scan(), {"next":0})
+        with mock.patch("kiwi_catalog.services.opening_issuer.audit", side_effect=RuntimeError("test fault")):
+            with self.assertRaises(RuntimeError):
+                self.scan()
+        self.assertEqual(self.opening_status(), "needs_review")
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+        self.assertEqual(self.scan(), {"next":0,"issued":1})
+
+    def test_installation_local_tamper_never_signs_and_no_private_receipt_leaks(self):
+        self.prepare_installation()
+        self.deliver()
+        with db_session(self.db_path) as conn:
+            conn.execute("update opening_installations set receipt_json=json_set(receipt_json,'$.installed',0)")
+        self.assertEqual(self.scan(sign=mock.Mock(side_effect=AssertionError)), {"next":0,"needs_review":1})
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+        view = self.client.get(self.center+self.opening).json()
+        for key in ("opening_ref","app_id","signature","receipt_json","key_thumbprint","deployment_id","runtime_origin"):
+            self.assertNotIn(key,view)
+
+    def test_installation_concurrent_deliveries_and_worker_passes_issue_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.prepare_installation()
+        sign = mock.Mock(wraps=self.signer.sign)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            self.assertEqual(list(pool.map(lambda _: self.deliver(), range(3))), ["recorded"]*3)
+            list(pool.map(lambda _: self.scan(sign=sign), range(3)))
+        sign.assert_called_once()
+        self.assertEqual(self.opening_status(), "issued")
+        self.assertEqual(self.scan(), {"next":0})
+        for invalid in ({"after":-1},{"limit":0},{"limit":True},{"limit":101}):
+            with self.assertRaises(ValidationError):
+                self.scan(**invalid)
+
+    def test_installation_wrong_approved_app_keeps_the_device_pending(self):
+        self.prepare_installation()
+        self.deliver(app_id="different-app")
+        self.assertEqual(self.scan(sign=mock.Mock(side_effect=AssertionError)), {"next":0,"needs_review":1})
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+
+    def test_opening_read_does_not_upgrade_to_writer_while_a_device_is_signing(self):
+        self.start_opening()
+        with db_session(self.db_path) as conn:
+            conn.execute("begin immediate")
+            conn.execute("update opening_consents set expires_at=0")
+            self.assertEqual(self.opening_status(), "awaiting_deployment")
+            conn.rollback()
+
+    def test_installation_migration_from_65_preserves_already_issued_approval(self):
+        from kiwi_catalog.db.migrations import run_migrations
+
+        self.prepare_worker()
+        self.issue()
+        with db_session(self.db_path) as conn:
+            before = tuple(conn.execute("select * from deployment_evidence").fetchone())
+            conn.execute("drop index opening_enrollment_match")
+            conn.execute("drop table opening_installations")
+            conn.execute("pragma user_version=65")
+            run_migrations(conn)
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0],66)
+            self.assertEqual(tuple(conn.execute("select * from deployment_evidence").fetchone()),before)
+            self.assertIsNone(conn.execute("select 1 from opening_installations").fetchone())
+        self.assertEqual(self.poll()["merchant_id"], self.merchant_id)
+
+    def test_installation_pending_reference_disappears_before_assignment_and_keeps_history_on_cancel(self):
+        from kiwi_catalog.services.connector_identity import issue_merchant_token
+        from tests.test_service_status import _call as read_status
+
+        self.prepare_installation()
+        with db_session(self.db_path) as conn:
+            token = issue_merchant_token(
+                conn, account_id=self.approval["account_id"], merchant_id=self.merchant_id, scope="catalog:read",
+                now=datetime.now(UTC).replace(microsecond=0).isoformat(),
+            )["access_token"]
+        def current():
+            code, body = read_status(self.app, "Bearer " + token)
+            self.assertEqual(code,200)
+            return body
+        self.assertIn("opening_ref", current())
+        self.deliver()
+        self.assertEqual(current()["catalog_store_state"],"pending")
+        self.assertNotIn("opening_ref",current())
+        self.owner_post(self.opening+"/cancel", self.confirmation)
+        self.assertEqual(current()["catalog_store_state"],"history")
+        self.assertNotIn("opening_ref",current())
+
+    def test_installation_preconsent_device_cannot_claim_owner_confirmation(self):
+        self.prepare_installation()
+        with db_session(self.db_path) as conn:
+            conn.execute("update enrollments set created_at='2000-01-01T00:00:00+00:00'")
+        self.deliver()
+        self.assertEqual(self.scan(),{"next":0,"awaiting_device":1})
+        self.assertEqual(self.poll()["error"],"authorization_pending")
