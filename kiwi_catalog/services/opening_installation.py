@@ -18,7 +18,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
-from typing import Any
+from typing import Any, Literal
 
 from kiwi_catalog.a2a.enrollment_canonical import canonical_bytes, canonical_digest
 from kiwi_catalog.core.errors import ConflictError, ValidationError
@@ -117,7 +117,7 @@ def record_installation(db_path: str | Path, receipt: dict[str, Any], signature:
 
 
 def _proposal(conn: sqlite3.Connection, opening_ref: str,
-              issued_at: int | None = None) -> str | tuple[dict[str, Any], str]:
+              *, phase: Literal["inspect", "reserve", "verify"]) -> str | tuple[dict[str, Any], str]:
     """Re-read the installation, original owner and sole eligible device in one snapshot."""
     saved = conn.execute(
         "select s.*,i.canceled_at from opening_installations s join opening_intents i using(opening_id) "
@@ -174,9 +174,34 @@ def _proposal(conn: sqlite3.Connection, opening_ref: str,
     evidence.update(purpose="kiwi.workbuddy-deployment.v1", opening_id=opening,
                     enrollment_id=device["enrollment_id"], account_id=row["account_id"],
                     intent_digest=row["intent_digest"])
-    envelope = _prepare_approval(conn, evidence, digest, issued_at=issued_at)
+    # Never reconstruct a second authorization with a fresh issued_at after
+    # the first signature may already have left the independent signer.
+    request = conn.execute(
+        "select occurred_at,digest from opening_audit where opening_id=? and event='signing_requested'",
+        (opening,),
+    ).fetchone()
+    if request is None:
+        if phase == "verify":
+            raise ConflictError("missing signing request")
+        if phase == "inspect":
+            return "reserve"
+    elif type(request["occurred_at"]) is not int:
+        raise ConflictError("invalid signing request")
+    envelope = _prepare_approval(conn, evidence, digest, issued_at=request["occurred_at"] if request else None)
     if isinstance(envelope, str):
         return envelope
+    fingerprint = canonical_digest(["kiwi.opening-signing-request.v1",
+                                    os.environ.get("KIWI_CATALOG_OPENING_PUBLIC_KEY_HEX", ""),
+                                    canonical_digest(envelope)])
+    if request is None:
+        # Persist only a digest and the exact second in the proposal. Sampling
+        # the clock again here would break retries across a second boundary.
+        conn.execute(
+            "insert into opening_audit(opening_id,event,occurred_at,digest) values(?,'signing_requested',?,?)",
+            (opening, envelope["approval"]["issued_at"], fingerprint),
+        )
+    elif request["digest"] != fingerprint:
+        raise ConflictError("original signing request changed")
     return envelope, evidence["deployment_id"]
 
 
@@ -192,17 +217,25 @@ def reconcile_installation(db_path: str | Path, opening_ref: str, *, sign: Calla
     with closing(owner), closing(open_connection(path, migrate=False)) as conn:
         with conn:
             conn.execute("begin")
-            candidate = _proposal(conn, opening_ref)
+            candidate = _proposal(conn, opening_ref, phase="inspect")
+        if candidate == "reserve":
+            # Do not upgrade the read snapshot. Recheck in a short write
+            # transaction, commit before calling the signer, never renew it.
+            with conn:
+                conn.execute("begin immediate")
+                candidate = _proposal(conn, opening_ref, phase="reserve")
         if isinstance(candidate, str):
             return candidate
         envelope, deployment = candidate
         payload = canonical_bytes(envelope)
+        if stopped is not None and stopped.is_set():
+            return "stopped"
         signature = sign(payload)
         with conn:
             conn.execute("begin immediate")
             if stopped is not None and stopped.is_set():
                 return "stopped"
-            fresh = _proposal(conn, opening_ref, envelope["approval"]["issued_at"])
+            fresh = _proposal(conn, opening_ref, phase="verify")
             if isinstance(fresh, str):
                 return fresh
             checked, current_deployment = fresh

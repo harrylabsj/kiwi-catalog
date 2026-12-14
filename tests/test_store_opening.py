@@ -1063,7 +1063,7 @@ class StoreOpeningTests(EnrollmentFixture):
             for key in ("enrollment_id", "account_id", "opening_id", "intent_digest", "device_code", "password"):
                 self.assertNotIn(key, json.loads(saved))
             self.assertEqual([x[0] for x in conn.execute("select event from opening_audit order by rowid")],
-                             ["created","confirmed","installation_recorded","verified","issued","consumed"])
+                             ["created","confirmed","installation_recorded","signing_requested","verified","issued","consumed"])
 
     def test_installation_rejects_wrong_reservation_scope_artifact_and_extra_identifiers(self):
         self.prepare_installation()
@@ -1301,3 +1301,95 @@ class StoreOpeningTests(EnrollmentFixture):
         with mock.patch("time.time",side_effect=lambda:clock[0]):
             self.assertEqual(self.scan(sign=delayed), {"next":0,"issued":1})
         self.assertEqual(self.poll()["merchant_id"],self.merchant_id)
+
+    def test_lost_signature_retries_the_exact_proposal_without_extending_lifetime(self):
+        from kiwi_catalog.services.opening_installation import SignerUnavailable
+
+        self.prepare_installation()
+        self.deliver()
+        base = self.installation["issued_at"]
+        attempts = []
+        replies = {}
+
+        def unreliable(payload):
+            attempts.append(payload)
+            if payload not in replies:
+                replies[payload] = self.signer.sign(payload)
+            if len(attempts) == 1:
+                raise SignerUnavailable
+            return replies[payload]
+
+        with mock.patch("time.time", return_value=base + 1):
+            self.assertEqual(self.scan(sign=unreliable), {"next":0, "signer_unavailable":1})
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+        with mock.patch("time.time", return_value=base + 12):
+            self.assertEqual(self.scan(sign=unreliable), {"next":0, "issued":1})
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(attempts[0], attempts[1])
+        proof = json.loads(attempts[0])["approval"]
+        self.assertEqual(proof["issued_at"], base + 1)
+        self.assertEqual(proof["expires_at"], self.installation["expires_at"])
+        with db_session(self.db_path) as conn:
+            self.assertEqual(json.loads(conn.execute("select approval_json from deployment_evidence").fetchone()[0]), proof)
+
+    def test_original_signing_request_rejects_a_different_device_issuer_or_clock_before_retry(self):
+        from kiwi_catalog.services.opening_installation import SignerUnavailable
+
+        self.prepare_installation()
+        self.deliver()
+        base = self.installation["issued_at"]
+        never = mock.Mock(side_effect=AssertionError)
+        with mock.patch("time.time", return_value=base + 10):
+            self.assertEqual(self.scan(sign=mock.Mock(side_effect=SignerUnavailable)), {"next":0,"signer_unavailable":1})
+        with mock.patch("time.time", return_value=base + 3):
+            self.assertEqual(self.scan(sign=never), {"next":0,"needs_review":1})
+        with mock.patch("time.time", return_value=base + 11):
+            with mock.patch.dict(os.environ, {"KIWI_CATALOG_OPENING_PUBLIC_KEY_HEX":"bc"*32}):
+                self.assertEqual(self.scan(sign=never), {"next":0,"needs_review":1})
+            with db_session(self.db_path) as conn:
+                conn.execute("update enrollments set enrollment_id='enr_alternate' where enrollment_id=?",
+                             (self.enrollment,))
+            self.assertEqual(self.scan(sign=never), {"next":0,"needs_review":1})
+            with db_session(self.db_path) as conn:
+                conn.execute("update enrollments set enrollment_id=? where enrollment_id='enr_alternate'",
+                             (self.enrollment,))
+            self.assertEqual(self.scan(), {"next":0,"issued":1})
+        never.assert_not_called()
+
+    def test_pending_signature_is_progress_only_and_withdrawal_stops_all_retries(self):
+        from kiwi_catalog.services.opening_installation import SignerUnavailable
+
+        self.prepare_installation()
+        self.deliver()
+
+        def status():
+            return self.client.get(self.center+self.opening).json()
+
+        before = status()
+        self.assertNotIn("signing_pending", before)
+        self.assertEqual(self.scan(sign=mock.Mock(side_effect=SignerUnavailable)), {"next":0,"signer_unavailable":1})
+        self.assertEqual(status(), {**before, "signing_pending":True})
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+        self.assertEqual(self.owner_post(self.opening+"/cancel",self.confirmation)["status"], "canceled")
+        self.assertNotIn("signing_pending", status())
+        self.assertEqual(self.scan(sign=mock.Mock(side_effect=AssertionError)), {"next":0})
+        with db_session(self.db_path) as conn:
+            self.assertEqual([r[0] for r in conn.execute("select event from opening_audit order by rowid")],
+                             ["created","confirmed","installation_recorded","signing_requested","canceled"])
+            self.assertIsNone(conn.execute("select 1 from deployment_evidence").fetchone())
+
+    def test_signing_digest_change_or_disappearance_during_wait_blocks_commit(self):
+        self.prepare_installation()
+        self.deliver()
+
+        def changed(payload):
+            with db_session(self.db_path) as conn:
+                conn.execute("update opening_audit set digest='changed' where event='signing_requested'")
+            return self.signer.sign(payload)
+
+        self.assertEqual(self.scan(sign=changed), {"next":0,"needs_review":1})
+        self.assertEqual(self.scan(sign=mock.Mock(side_effect=AssertionError)), {"next":0,"needs_review":1})
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+        with db_session(self.db_path) as conn:
+            self.assertIsNone(conn.execute("select 1 from deployment_evidence").fetchone())
