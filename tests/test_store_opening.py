@@ -1232,3 +1232,72 @@ class StoreOpeningTests(EnrollmentFixture):
         self.deliver()
         self.assertEqual(self.scan(),{"next":0,"awaiting_device":1})
         self.assertEqual(self.poll()["error"],"authorization_pending")
+
+    def test_signing_wait_does_not_lock_out_owner_withdrawal_or_allow_late_grant(self):
+        self.prepare_installation()
+        self.deliver()
+
+        def delayed_sign(payload):
+            self.assertEqual(self.opening_status(), "awaiting_device")
+            self.assertEqual(self.scan(sign=mock.Mock(side_effect=AssertionError)), {"next":0,"busy":1})
+            self.assertEqual(self.owner_post(self.opening+"/cancel", self.confirmation)["status"], "canceled")
+            return self.signer.sign(payload)
+
+        self.assertEqual(self.scan(sign=delayed_sign), {"next":0,"canceled":1})
+        self.assertEqual(self.opening_status(), "canceled")
+        self.assertEqual(self.poll()["error"], "authorization_pending")
+        self.assertEqual(self.scan(), {"next":0})
+        with db_session(self.db_path) as conn:
+            self.assertIsNone(conn.execute("select 1 from deployment_evidence").fetchone())
+            self.assertIsNone(conn.execute("select 1 from opening_audit where event in ('issued','consumed')").fetchone())
+
+    def test_signing_rechecks_owner_and_card_after_wait(self):
+        self.prepare_installation()
+        self.deliver()
+
+        def suspend(payload):
+            self.set_owner(active=False)
+            return self.signer.sign(payload)
+
+        self.assertEqual(self.scan(sign=suspend),{"next":0,"needs_review":1})
+        self.set_owner()
+
+        def changed(payload):
+            with db_session(self.db_path) as conn:
+                conn.execute("update enrollments set public_profile_revision='different'")
+            return self.signer.sign(payload)
+
+        self.assertEqual(self.scan(sign=changed),{"next":0,"needs_review":1})
+        self.assertEqual(self.poll()["error"],"authorization_pending")
+        with db_session(self.db_path) as conn:
+            self.assertFalse(conn.execute("select 1 from deployment_evidence").fetchone())
+
+    def test_signing_expiry_during_wait_never_renews_original_receipt(self):
+        self.prepare_installation()
+        self.deliver()
+        clock = [self.installation["issued_at"]]
+
+        def delayed(payload):
+            clock[0] = self.installation["expires_at"]
+            return self.signer.sign(payload)
+
+        with mock.patch("time.time", side_effect=lambda:clock[0]):
+            self.assertEqual(self.scan(sign=delayed), {"next":0,"expired":1})
+            self.assertEqual(self.opening_status(), "expired")
+        with db_session(self.db_path) as conn:
+            self.assertIsNone(conn.execute("select 1 from deployment_evidence").fetchone())
+
+    def test_signing_preserves_original_proposal_across_clock_tick(self):
+        self.prepare_installation()
+        self.deliver()
+        base = self.installation["issued_at"]
+        clock = [base]
+
+        def delayed(payload):
+            self.assertEqual(json.loads(payload)["approval"]["issued_at"],base)
+            clock[0] += 2
+            return self.signer.sign(payload)
+
+        with mock.patch("time.time",side_effect=lambda:clock[0]):
+            self.assertEqual(self.scan(sign=delayed), {"next":0,"issued":1})
+        self.assertEqual(self.poll()["merchant_id"],self.merchant_id)

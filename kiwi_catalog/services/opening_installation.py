@@ -17,19 +17,25 @@ from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 from kiwi_catalog.a2a.enrollment_canonical import canonical_bytes, canonical_digest
 from kiwi_catalog.core.errors import ConflictError, ValidationError
 from kiwi_catalog.db.session import now_iso, open_connection
 from kiwi_catalog.services.opening_center import DIGEST, audit, require_new_store
-from kiwi_catalog.services.opening_issuer import _issue_locked, _verify
+from kiwi_catalog.services.opening_issuer import _commit_approval, _prepare_approval, _verify
+from kiwi_catalog.services.verification_queue_ownership import acquire_worker_lock
 from kiwi_catalog.services.store_opening import MAX_TTL
 
 PURPOSE = "kiwi.workbuddy-installation.v1"
 _IDS = ("app_id", "deployment_id", "merchant_id")
 _DIGESTS = ("opening_ref", "key_thumbprint", "card_digest")
 _NUMBERS = ("generation", "service_epoch", "issued_at", "expires_at")
+
+
+class SignerUnavailable(Exception):
+    """Transient signing service failures must not change an owner's consent."""
 
 
 def _validate(receipt: dict[str, Any], signature: str) -> None:
@@ -110,65 +116,103 @@ def record_installation(db_path: str | Path, receipt: dict[str, Any], signature:
         return "recorded"
 
 
-def reconcile_installation(db_path: str | Path, opening_ref: str, *, sign: Callable[[bytes], bytes]) -> str:
-    """Private worker retry. Never choose the newest of multiple matching devices."""
-    with closing(open_connection(db_path, migrate=False)) as conn, conn:
-        conn.execute("begin immediate")
-        saved = conn.execute("select * from opening_installations where opening_ref=?", (opening_ref,)).fetchone()
-        if not saved:
-            raise ConflictError("no recorded installation")
-        try:
-            receipt = json.loads(saved["receipt_json"])
-        except (ValueError, RecursionError) as exc:
-            raise ValidationError("unreadable installation") from exc
-        _validate(receipt, saved["signature"])
-        if any(receipt[k] != saved[k] for k in ("opening_ref", "deployment_id", "app_id", "runtime_origin",
-                                               "key_thumbprint", "expires_at")):
-            raise ConflictError("installation changed")
-        row = _original(conn, receipt)
-        opening = row["opening_id"]
-        digest = canonical_digest(receipt)
-        if saved["opening_id"] != opening or not conn.execute(
-            "select 1 from opening_audit where opening_id=? and event='installation_recorded' and digest=?",
-            (opening, digest),
-        ).fetchone():
-            raise ConflictError("installation audit mismatch")
-        prior = conn.execute("select * from deployment_evidence where opening_id=?", (opening,)).fetchone()
-        if prior:
-            if prior["evidence_digest"] != digest:
-                raise ConflictError("opening already assigned")
-            if prior["consumed_at"] is not None:
-                return "consumed"
-            return "issued" if int(time.time()) < json.loads(prior["approval_json"])["expires_at"] else "expired"
-        if not receipt["issued_at"] <= int(time.time()) < min(receipt["expires_at"], row["expires_at"]):
-            return "expired"
-        require_new_store(conn, row["merchant_id"])
-        # Include canceled and expired attempts. A later retry must not silently
-        # replace a device for the same installation.
-        candidates = conn.execute(
-            "select enrollment_id,status,expires_at,generation,service_epoch from enrollments "
-            "where runtime_origin=? and key_thumbprint=? and created_at>=? limit 2",
-            (receipt["runtime_origin"], receipt["key_thumbprint"],
-             datetime.fromtimestamp(row["confirmed_at"], UTC).isoformat(timespec="seconds")),
-        ).fetchall()
-        if not candidates:
-            return "awaiting_device"
-        device = candidates[0]
-        if (len(candidates) != 1 or device["status"] != "ready_for_authorization"
-                or device["expires_at"] <= now_iso()
-                or any(device[key] != receipt[key] for key in ("generation", "service_epoch"))):
-            raise ConflictError("unique pending original device required")
-        # Derive the internal identifiers only from the verified reservation and
-        # signed device record. Seal the digest of the actual signed receipt.
-        evidence = {k: v for k, v in receipt.items() if k != "opening_ref"}
-        evidence.update(purpose="kiwi.workbuddy-deployment.v1", opening_id=opening,
-                        enrollment_id=device["enrollment_id"], account_id=row["account_id"],
-                        intent_digest=row["intent_digest"])
-        return _issue_locked(conn, evidence, digest, sign)
+def _proposal(conn: sqlite3.Connection, opening_ref: str,
+              issued_at: int | None = None) -> str | tuple[dict[str, Any], str]:
+    """Re-read the installation, original owner and sole eligible device in one snapshot."""
+    saved = conn.execute(
+        "select s.*,i.canceled_at from opening_installations s join opening_intents i using(opening_id) "
+        "where s.opening_ref=?", (opening_ref,),
+    ).fetchone()
+    if not saved:
+        raise ConflictError("no recorded installation")
+    if saved["canceled_at"] is not None:
+        return "canceled"
+    try:
+        receipt = json.loads(saved["receipt_json"])
+    except (ValueError, RecursionError) as exc:
+        raise ValidationError("unreadable installation") from exc
+    _validate(receipt, saved["signature"])
+    if any(receipt[k] != saved[k] for k in ("opening_ref", "deployment_id", "app_id", "runtime_origin",
+                                           "key_thumbprint", "expires_at")):
+        raise ConflictError("installation changed")
+    row = _original(conn, receipt)
+    opening = row["opening_id"]
+    digest = canonical_digest(receipt)
+    if saved["opening_id"] != opening or not conn.execute(
+        "select 1 from opening_audit where opening_id=? and event='installation_recorded' and digest=?",
+        (opening, digest),
+    ).fetchone():
+        raise ConflictError("installation audit mismatch")
+    prior = conn.execute("select * from deployment_evidence where opening_id=?", (opening,)).fetchone()
+    if prior:
+        if prior["evidence_digest"] != digest:
+            raise ConflictError("opening already assigned")
+        if prior["consumed_at"] is not None:
+            return "consumed"
+        return "issued" if int(time.time()) < json.loads(prior["approval_json"])["expires_at"] else "expired"
+    if not receipt["issued_at"] <= int(time.time()) < min(receipt["expires_at"], row["expires_at"]):
+        return "expired"
+    require_new_store(conn, row["merchant_id"])
+    # Include canceled and expired attempts. A later retry must not silently
+    # replace a device for the same installation.
+    candidates = conn.execute(
+        "select enrollment_id,status,expires_at,generation,service_epoch from enrollments "
+        "where runtime_origin=? and key_thumbprint=? and created_at>=? limit 2",
+        (receipt["runtime_origin"], receipt["key_thumbprint"],
+         datetime.fromtimestamp(row["confirmed_at"], UTC).isoformat(timespec="seconds")),
+    ).fetchall()
+    if not candidates:
+        return "awaiting_device"
+    device = candidates[0]
+    if (len(candidates) != 1 or device["status"] != "ready_for_authorization"
+            or device["expires_at"] <= now_iso()
+            or any(device[key] != receipt[key] for key in ("generation", "service_epoch"))):
+        raise ConflictError("unique pending original device required")
+    # Derive the internal identifiers only from the verified reservation and
+    # signed device record. Seal the digest of the actual signed receipt.
+    evidence = {k: v for k, v in receipt.items() if k != "opening_ref"}
+    evidence.update(purpose="kiwi.workbuddy-deployment.v1", opening_id=opening,
+                    enrollment_id=device["enrollment_id"], account_id=row["account_id"],
+                    intent_digest=row["intent_digest"])
+    envelope = _prepare_approval(conn, evidence, digest, issued_at=issued_at)
+    if isinstance(envelope, str):
+        return envelope
+    return envelope, evidence["deployment_id"]
+
+
+def reconcile_installation(db_path: str | Path, opening_ref: str, *, sign: Callable[[bytes], bytes],
+                           stopped: Event | None = None) -> str:
+    """Wait for an external signer without blocking withdrawal or device writes."""
+    path = Path(db_path).expanduser().resolve(strict=True)
+    try:
+        owner = acquire_worker_lock(path, opening=True)
+    except ConflictError:
+        # Another scanner owns this pass. No change to merchant-visible status.
+        return "busy"
+    with closing(owner), closing(open_connection(path, migrate=False)) as conn:
+        with conn:
+            conn.execute("begin")
+            candidate = _proposal(conn, opening_ref)
+        if isinstance(candidate, str):
+            return candidate
+        envelope, deployment = candidate
+        payload = canonical_bytes(envelope)
+        signature = sign(payload)
+        with conn:
+            conn.execute("begin immediate")
+            if stopped is not None and stopped.is_set():
+                return "stopped"
+            fresh = _proposal(conn, opening_ref, envelope["approval"]["issued_at"])
+            if isinstance(fresh, str):
+                return fresh
+            checked, current_deployment = fresh
+            if current_deployment != deployment or canonical_bytes(checked) != payload:
+                raise ConflictError("installation changed while signing")
+            return _commit_approval(conn, checked, current_deployment, signature)
 
 
 def process_pending(db_path: str | Path, *, sign: Callable[[bytes], bytes],
-                    after: int = 0, limit: int = 50) -> dict[str, int]:
+                    after: int = 0, limit: int = 50, stopped: Event | None = None) -> dict[str, int]:
     """Run one bounded private-worker page. Restart from zero on the next pass.
 
     One ambiguous receipt must not starve unrelated stores. Each issuance
@@ -187,8 +231,14 @@ def process_pending(db_path: str | Path, *, sign: Callable[[bytes], bytes],
         ).fetchall()
     report = {"next": rows[limit - 1]["position"] if len(rows) > limit else 0}
     for saved in rows[:limit]:
+        if stopped is not None and stopped.is_set():
+            break
         try:
-            state = reconcile_installation(db_path, saved["opening_ref"], sign=sign)
+            state = reconcile_installation(db_path, saved["opening_ref"], sign=sign, stopped=stopped)
+        except SignerUnavailable:
+            # Continue the rest of the page. A failed signature is not a
+            # merchant rejection and must not block unrelated valid receipts.
+            state = "signer_unavailable"
         except (ValidationError, ConflictError):
             # Keep a bounded, content-free reason for the owner. Re-read on
             # retry so an account recovery can continue the same signed record.
