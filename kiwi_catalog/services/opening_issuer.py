@@ -83,14 +83,16 @@ def issue(db_path: str | Path, evidence: dict[str, Any], signature: str, *,
                         (opening, evidence["deployment_id"], evidence["app_id"], str(evidence.get("runtime_origin")),
                          str(evidence.get("key_thumbprint")))).fetchone():
             raise ConflictError("continue the recorded installation")
-        return _issue_locked(conn, evidence, digest, sign)
+        envelope = _prepare_approval(conn, evidence, digest)
+        if isinstance(envelope, str):
+            return envelope
+        return _commit_approval(conn, envelope, evidence["deployment_id"], sign(canonical_bytes(envelope)))
 
 
-def _issue_locked(conn: sqlite3.Connection, evidence: dict[str, Any], digest: str,
-                  sign: Callable[[bytes], bytes]) -> str:
-    """Called only after host signature verification, inside the original write transaction."""
+def _prepare_approval(conn: sqlite3.Connection, evidence: dict[str, Any], digest: str,
+                      *, issued_at: int | None = None) -> str | dict[str, Any]:
+    """Construct a proposal using only revalidated host claims and the current snapshot."""
     opening = evidence["opening_id"]
-    issuer = os.environ.get("KIWI_CATALOG_OPENING_PUBLIC_KEY_HEX", "")
     artifact = os.environ.get("KIWI_CATALOG_OPENING_ARTIFACT_DIGEST", "")
     now = int(time.time())
     row = conn.execute(
@@ -140,18 +142,26 @@ def _issue_locked(conn: sqlite3.Connection, evidence: dict[str, Any], digest: st
                 "inventory_scope": "account", "inventory_complete": True, "prior_stores": 0,
                 "control_verified": True, "installed": True, "artifact_digest": artifact,
                 "running_digest": artifact, "issued_at": start, "expires_at": end}
+    if issued_at is not None and not start <= issued_at <= now:
+        raise ValidationError("invalid approval window")
     proof = {**claims, "purpose": PURPOSE, "actions": list(ACTIONS),
-             "issued_at": now, "expires_at": min(row["expires_at"], end)}
+             "issued_at": now if issued_at is None else issued_at, "expires_at": min(row["expires_at"], end)}
     if (set(expected) != set(evidence) or any(type(evidence[k]) is not type(v) or evidence[k] != v
                                               for k, v in expected.items()) or not _matches_target(device, proof)):
         raise ValidationError("deployment does not match the approved opening")
-    envelope = _envelope(opening, row["intent_digest"], digest, proof)
-    seal = sign(canonical_bytes(envelope)).hex()
+    return _envelope(opening, row["intent_digest"], digest, proof)
+
+
+def _commit_approval(conn: sqlite3.Connection, envelope: dict[str, Any], deployment: str, signature: bytes) -> str:
+    """Persist a validated, still current proposal and both audit events atomically."""
+    issuer = os.environ.get("KIWI_CATALOG_OPENING_PUBLIC_KEY_HEX", "")
+    opening, proof, digest = envelope["opening_id"], envelope["approval"], envelope["evidence_digest"]
+    seal = signature.hex()
     if not _verify(issuer, seal, envelope) or time.time() >= proof["expires_at"]:
         raise ValidationError("invalid issuer response")
     conn.execute("insert into deployment_evidence(opening_id,enrollment_id,deployment_id,evidence_digest,"
                  "approval_json,signature) values(?,?,?,?,?,?)",
-                 (opening, device["enrollment_id"], evidence["deployment_id"], digest, json.dumps(proof), seal))
+                 (opening, proof["enrollment_id"], deployment, digest, json.dumps(proof), seal))
     audit(conn, opening, "verified", digest)
     audit(conn, opening, "issued", canonical_digest(proof))
     return "issued"
