@@ -20,7 +20,7 @@ from unittest import mock
 
 from kiwi_catalog.discovery.fetcher import ProfileFetcher
 from kiwi_catalog.discovery.trust import TrustPolicy
-from kiwi_catalog.services import runtime_keepalive
+from kiwi_catalog.services import runtime_keepalive, runtime_keepalive_lifecycle
 
 _HOST = "linkluck-reception.app.workbuddy.host"
 _ORIGIN = f"https://{_HOST}"
@@ -28,7 +28,8 @@ _SECRET = "test-only-sharecode"
 
 
 class FakeFetcher:
-    def __init__(self, status: int = 200, error: Exception | None = None) -> None:
+    def __init__(self, status: int = 200, error: Exception | None = None, body: str = "") -> None:
+        self.body = body
         self.status = status
         self.error = error
         self.calls: list[str] = []
@@ -37,7 +38,7 @@ class FakeFetcher:
         self.calls.append(url)
         if self.error is not None:
             raise self.error
-        return SimpleNamespace(status_code=self.status)
+        return SimpleNamespace(status_code=self.status, body=self.body)
 
 
 class GatewayTest(unittest.TestCase):
@@ -55,6 +56,44 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(len(fetcher.calls), 1)
         self.assertTrue(fetcher.calls[0].startswith(f"{_ORIGIN}/merchant/?"))
         self.assertIn("sharecode=", fetcher.calls[0])
+
+    def test_configured_livez_probe_never_visits_the_merchant_page(self) -> None:
+        gateway = runtime_keepalive_lifecycle.gateway_from_env({
+            "KIWI_CATALOG_KEEPALIVE_TRUSTED_HOSTS": _HOST,
+            "KIWI_CATALOG_KEEPALIVE_PROBE": "livez",
+        })
+        self.assertIsNotNone(gateway)
+        fetcher = FakeFetcher(body='{"ok":true,"node":"v22.19.0"}')
+        with mock.patch.object(ProfileFetcher, "fetch_no_redirect", side_effect=fetcher.fetch_no_redirect):
+            result = gateway.wake(agent_id="cagt_x", runtime_origin=_ORIGIN, secret=_SECRET)
+        self.assertEqual(result, "request_sent")
+        self.assertEqual(len(fetcher.calls), 1)
+        self.assertTrue(fetcher.calls[0].startswith(f"{_ORIGIN}/livez?sharecode="))
+
+    def test_livez_never_falls_back_to_a_page_or_reports_a_placeholder_as_delivered(self) -> None:
+        for status, body in [
+            (200, "<html>Sign in</html>"), (200, "ok"), (200, "{}"), (200, "[]"),
+            (200, '{"ok":1}'), (200, '{"ok":false}'), (200, '{"ok":true}'),
+            (200, '{"ok":true,"node":""}'), (200, '{"ok":true,"node":1}'),
+            (302, ""), (403, ""), (404, ""), (503, ""),
+        ]:
+            with self.subTest(status=status, body=body):
+                fetcher = FakeFetcher(status=status, body=body)
+                gateway = runtime_keepalive.WorkBuddyKeepaliveGateway(
+                    trusted_hosts=[_HOST], probe="livez", fetcher=fetcher
+                )
+                with self.assertRaisesRegex(runtime_keepalive.KeepaliveDeliveryError, "^delivery_failed$"):
+                    gateway.wake(agent_id="cagt_x", runtime_origin=_ORIGIN, secret=_SECRET)
+                self.assertEqual(len(fetcher.calls), 1)
+                self.assertTrue(fetcher.calls[0].startswith(f"{_ORIGIN}/livez?"))
+
+    def test_unknown_probe_configuration_cannot_select_an_arbitrary_route(self) -> None:
+        for value in ("status", "/merchant/", "https://example.invalid", "livez?query=1"):
+            with self.subTest(value=value), self.assertRaises(runtime_keepalive.ValidationError):
+                runtime_keepalive_lifecycle.gateway_from_env({
+                    "KIWI_CATALOG_KEEPALIVE_TRUSTED_HOSTS": _HOST,
+                    "KIWI_CATALOG_KEEPALIVE_PROBE": value,
+                })
 
     def test_302_is_not_followed_or_treated_as_success(self) -> None:
         fetcher = FakeFetcher(302)
