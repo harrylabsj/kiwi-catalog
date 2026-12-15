@@ -28,7 +28,7 @@ WorkBuddy 提供会话、账号侧应用清单和托管能力，Catalog 保存�
 | 操作 | 请求与结果 |
 |---|---|
 | `POST /v1/accounts/store-openings` | 提交 16–96 位不透明 `request_id`、`profile`（name、description、organization、version），可带 `batch`（digest、rows 和可选的 visible_sheet）。同一账号同一请求号重试返回原单。改内容、已有原店记录或另有未撤回申请返回 409 |
-| `GET /v1/accounts/store-openings/{opening_id}` | 只读本人申请。以 `current` 查询未撤回的原单。无匹配返回 404，不能据此另开店 |
+| `GET /v1/accounts/store-openings/{opening_id}` | 只读本人申请。以 `current` 查询未撤回的原单。无匹配返回 404，不能据此另开店。已发布且原绑定仍有效时附 `deployment_ref` 与 `installation` 只读投影（app_id、runtime_origin、deployment_id、generation、service_epoch、artifact_digest），供升级时与平台应用管理记录交叉核对；投影不授予任何权限，回执或绑定有一项不符即不出现 |
 | `POST /v1/accounts/store-openings/{opening_id}/confirm` | 仅接受明确编号与正文 `{"intent_digest":"sha256:…"}`。确认冻结资料及可选首批摘要，30 分钟内办理，重试不延期 |
 | `POST /v1/accounts/store-openings/{opening_id}/cancel` | 同一编号和摘要。首次公开前撤回原申请，连同原接入和符合条件的绑定一起撤销。已公开或目标冲突时返回 409 |
 

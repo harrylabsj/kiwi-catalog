@@ -183,6 +183,25 @@ class PublicationControlTests(unittest.TestCase):
             self.assertNotIn(field, view.json())
         return view.json()
 
+    def test_installation_projection_is_read_only_and_matches_the_signed_receipt(self):
+        self.assertNotIn("installation", self.projection())
+        self.assertEqual(self.roundtrip(self.f.host.sign)[0], 200)
+        view = self.projection()
+        receipt = self.f.installation
+        self.assertEqual(view["installation"], {
+            "app_id": receipt["app_id"],
+            "runtime_origin": receipt["runtime_origin"],
+            "deployment_id": receipt["deployment_id"],
+            "generation": receipt["generation"],
+            "service_epoch": receipt["service_epoch"],
+            "artifact_digest": receipt["artifact_digest"],
+        })
+        self.assertNotIn("signature", json.dumps(view["installation"]))
+        self.assertIn("deployment_ref", view)
+        with db_session(self.case.db) as conn:
+            conn.execute("update opening_installations set app_id='changed'")
+        self.assertNotIn("installation", self.projection())
+
     def test_deployment_reference_only_for_the_published_and_active_original_binding(self):
         self.assertNotIn("deployment_ref", self.projection())
         self.assertEqual(self.roundtrip(self.f.host.sign)[0], 200)

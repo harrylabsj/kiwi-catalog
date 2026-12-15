@@ -149,11 +149,20 @@ def _published_deployment(conn: sqlite3.Connection, row: sqlite3.Row, evidence: 
                                                        "opening_ref", "expires_at"))
                 or any(receipt[k] != binding[k] for k in ("runtime_origin", "key_thumbprint", "service_epoch"))):
             return None
-        return canonical_digest(["kiwi.opening-deployment.v1", receipt["opening_ref"], receipt["app_id"],
-                                 receipt["runtime_origin"], receipt["deployment_id"], receipt["generation"],
-                                 receipt["service_epoch"], receipt["artifact_digest"]])
+        return receipt
     except (ConflictError, PermissionDenied, ValidationError, ValueError, TypeError, KeyError, RecursionError):
         return None
+
+
+def _deployment_projection(receipt: dict[str, Any]) -> dict[str, Any]:
+    """Read-only identity fields for upgrade cross-checks. Grants no permission."""
+    return {
+        "deployment_ref": canonical_digest(["kiwi.opening-deployment.v1", receipt["opening_ref"], receipt["app_id"],
+                                            receipt["runtime_origin"], receipt["deployment_id"], receipt["generation"],
+                                            receipt["service_epoch"], receipt["artifact_digest"]]),
+        "installation": {k: receipt[k] for k in ("app_id", "runtime_origin", "deployment_id", "generation",
+                                                 "service_epoch", "artifact_digest")},
+    }
 
 
 def _view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
@@ -197,9 +206,10 @@ def _view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
                 status = "expired"
         else:
             status = "awaiting_deployment"
-    deployment = _published_deployment(conn, row, evidence) if status == "published" and evidence else None
+    receipt = _published_deployment(conn, row, evidence) if status == "published" and evidence else None
+    deployment = _deployment_projection(receipt) if receipt else None
     return {"__no_store__": True, "opening_id": opening, "intent_digest": row["intent_digest"], "status": status,
-            **({"deployment_ref": deployment} if deployment else {}),
+            **({"deployment_ref": deployment["deployment_ref"], "installation": deployment["installation"]} if deployment else {}),
             **({"control_review_required": True} if held else {}),
             **({"signing_pending": True} if signing and status == "awaiting_device" else {}),
             "request_ref": canonical_digest(["kiwi.opening-request.v1", row["merchant_id"], row["request_id"]]),
