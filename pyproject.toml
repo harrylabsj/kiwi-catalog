@@ -46,6 +46,7 @@ warn_unused_ignores = true
 kiwi-catalog-opening-pair = "kiwi_catalog.scripts.opening_pair:main"
 kiwi-catalog-opening-signer = "kiwi_catalog.scripts.opening_signer:main"
 kiwi-catalog-opening-receipt = "kiwi_catalog.scripts.opening_receipt:main"
+kiwi-catalog-opening-status = "kiwi_catalog.scripts.opening_status:main"
 kiwi-catalog-opening-worker = "kiwi_catalog.scripts.opening_worker:main"
 kiwi-catalog-api = "kiwi_catalog.scripts.kiwi_catalog_api:main"
 kiwi-catalog = "kiwi_catalog.cli:main"
