@@ -112,7 +112,7 @@ def _create(conn: sqlite3.Connection, account: dict[str, Any], body: dict[str, A
     return opening
 
 
-def _published_deployment(conn: sqlite3.Connection, row: sqlite3.Row, evidence: sqlite3.Row) -> str | None:
+def _published_deployment(conn: sqlite3.Connection, row: sqlite3.Row, evidence: sqlite3.Row) -> dict[str, Any] | None:
     """Private comparison only. A published application URL does not identify the deployment."""
     from kiwi_catalog.core.errors import PermissionDenied
     from kiwi_catalog.services.enrollments import verify_opening_binding_owner
