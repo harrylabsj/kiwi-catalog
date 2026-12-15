@@ -30,7 +30,7 @@ from kiwi_catalog.api import auth as api_auth
 from kiwi_catalog.api.handlers import runtime_keepalive as keepalive_api
 from kiwi_catalog.core.errors import AuthError, ValidationError
 from kiwi_catalog.db.session import init_db
-from kiwi_catalog.services import runtime_access, runtime_keepalive
+from kiwi_catalog.services import runtime_access, runtime_keepalive, runtime_keepalive_lifecycle
 
 _NOW = "2026-11-04T04:00:00+00:00"
 _OLD = "2026-11-01T00:00:00+00:00"
@@ -271,6 +271,32 @@ class KeepaliveTest(unittest.TestCase):
         after = self._scheduler(gateway).run_once(now="2026-11-04T04:20:00+00:00")
         self.assertEqual(after.wake_requested, 0)
         self.assertEqual(len(gateway.calls), 1)
+
+    def test_livez_still_requires_owner_consent_and_never_renews_the_heartbeat(self) -> None:
+        env = {
+            "KIWI_CATALOG_KEEPALIVE_TRUSTED_HOSTS": "fixture.app.workbuddy.host",
+            "KIWI_CATALOG_KEEPALIVE_PROBE": "livez",
+        }
+        configured = runtime_keepalive_lifecycle.configured_scheduler
+        self.assertIsNone(configured(self.db_path, env))
+        env["KIWI_CATALOG_KEEPALIVE_ENABLED"] = "1"
+        scheduler = configured(self.db_path, env)
+        self.assertIsNotNone(scheduler)
+        with mock.patch("kiwi_catalog.discovery.fetcher.ProfileFetcher.fetch_no_redirect") as fetch:
+            fetch.return_value.status_code = 200
+            fetch.return_value.body = '{"ok":true,"node":"v22.19.0"}'
+            self.assertEqual(scheduler.run_once(now=_NOW).wake_requested, 0)
+            fetch.assert_not_called()
+            self._grant()
+            tick = scheduler.run_once(now="2026-11-04T04:05:00+00:00")
+            self.assertEqual(tick.wake_requested, 1)
+            fetch.assert_called_once()
+            self.assertTrue(fetch.call_args.args[0].startswith("https://fixture.app.workbuddy.host/livez?"))
+            row = self.conn.execute("select last_seen_at from catalog_agents").fetchone()
+            self.assertEqual(row[0], _OLD)
+            keepalive_api.update_consent(self.db_path, _AGENT, self._owner_payload(granted=False))
+            self.assertEqual(scheduler.run_once(now="2026-11-04T04:10:00+00:00").wake_requested, 0)
+            fetch.assert_called_once()
 
     def test_only_a_real_heartbeat_changes_freshness(self) -> None:
         self._grant()

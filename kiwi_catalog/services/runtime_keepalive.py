@@ -26,7 +26,9 @@ runtime's signed heartbeat endpoint can make an agent fresh again.
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
@@ -175,24 +177,27 @@ class NoRedirectFetcher(Protocol):
 
 
 class WorkBuddyKeepaliveGateway:
-    """Verified-path adapter for the evidence-backed ``GET /merchant/`` probe.
+    """One fixed GET per attempt, on explicitly approved hosts only.
 
-    The target host must be explicitly allowlisted by the caller. The URL is
-    fixed to ``/merchant/``; no user path, query, redirect, cookie or header is
-    accepted. DNS pinning, private-range rejection and response bounds are
-    delegated to ProfileFetcher.fetch_no_redirect.
+    Legacy installations keep /merchant/. The operator can select /livez for
+    a verified Runtime deployment without an independent merchant page.
+    The result only describes delivery. It does not update merchant freshness.
     """
 
     def __init__(
         self,
         *,
         trusted_hosts: Collection[str],
+        probe: str = "merchant",
         fetcher: NoRedirectFetcher | None = None,
         timeout: float = 5.0,
     ) -> None:
         hosts = frozenset(str(host).strip().lower() for host in trusted_hosts)
         if not hosts or any(not host or "*" in host or "/" in host for host in hosts):
             raise ValidationError("keepalive trusted_hosts must be explicit hostnames")
+        if probe not in ("merchant", "livez"):
+            raise ValidationError("keepalive probe must be merchant or livez")
+        self._path = "/livez" if probe == "livez" else "/merchant/"
         self.trusted_hosts = hosts
         self.timeout = timeout
         self._fetcher = fetcher
@@ -212,7 +217,7 @@ class WorkBuddyKeepaliveGateway:
             ):
                 raise KeepaliveDeliveryError("origin_not_trusted")
             target = runtime_access.append_share_parameter(
-                runtime_origin.rstrip("/") + "/merchant/", secret
+                runtime_origin.rstrip("/") + self._path, secret
             )
             fetcher = self._fetcher
             if fetcher is None:
@@ -223,6 +228,17 @@ class WorkBuddyKeepaliveGateway:
             result = fetcher.fetch_no_redirect(target, timeout=self.timeout)
             if int(getattr(result, "status_code", 0)) != 200:
                 raise KeepaliveDeliveryError("delivery_failed")
+            if self._path == "/livez":
+                # Reject platform login pages and the plain-text first-publish
+                # placeholder. Do not fall back to the merchant page on failure.
+                body = result.body
+                if not isinstance(body, str) or len(body) > 1024:
+                    raise KeepaliveDeliveryError("delivery_failed")
+                payload = json.loads(body)
+                if (not isinstance(payload, dict) or payload.get("ok") is not True
+                        or not isinstance(payload.get("node"), str)
+                        or not re.fullmatch(r"v[0-9]+[.][0-9]+[.][0-9]+", payload["node"])):
+                    raise KeepaliveDeliveryError("delivery_failed")
             return "request_sent"
         except KeepaliveDeliveryError:
             raise

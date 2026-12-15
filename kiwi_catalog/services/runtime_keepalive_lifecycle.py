@@ -32,6 +32,7 @@ from kiwi_catalog.services.runtime_keepalive import (
 
 ENABLED_ENV = "KIWI_CATALOG_KEEPALIVE_ENABLED"
 HOSTS_ENV = "KIWI_CATALOG_KEEPALIVE_TRUSTED_HOSTS"
+PROBE_ENV = "KIWI_CATALOG_KEEPALIVE_PROBE"
 POLL_ENV = "KIWI_CATALOG_KEEPALIVE_POLL_SECONDS"
 
 
@@ -41,7 +42,8 @@ def gateway_from_env(env: Any = None) -> WorkBuddyKeepaliveGateway | None:
     hosts = [part.strip().lower() for part in raw.split(",") if part.strip()]
     if not hosts:
         return None
-    return WorkBuddyKeepaliveGateway(trusted_hosts=hosts)
+    probe = str(values.get(PROBE_ENV, "merchant")).strip().lower()
+    return WorkBuddyKeepaliveGateway(trusted_hosts=hosts, probe=probe)
 
 
 def configured_scheduler(db_path: str, env: Any = None) -> KeepaliveScheduler | None:
