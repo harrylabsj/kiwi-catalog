@@ -401,7 +401,7 @@ wheels = [
 
 [[package]]
 name = "kiwi-catalog"
-version = "0.5.34"
+version = "0.5.35"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
