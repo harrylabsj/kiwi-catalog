@@ -37,7 +37,7 @@ from kiwi_catalog.api import auth as api_auth
 from kiwi_catalog.api import idempotency as api_idempotency
 from kiwi_catalog.api.handlers.common import result_limit
 from kiwi_catalog.core.errors import AuthError, PermissionDenied, ValidationError
-from kiwi_catalog.db.session import db_session
+from kiwi_catalog.db.session import db_session, now_iso
 from kiwi_catalog.listings import sqlite_repository as repo
 from kiwi_catalog.listings.contracts import legacy_fresh_until, validate_publish_payload
 from kiwi_catalog.listings.domain import LISTING_FRESHNESS_STATES
@@ -321,6 +321,9 @@ def v1_search_listings(
         except SearchQueryError as exc:
             raise ValidationError(str(exc)) from exc
         results: list[dict[str, Any]] = []
+        # One observation time for every listing in this page, including rows
+        # from the same merchant at the heartbeat expiry boundary.
+        observed_at = now_iso()
         for row in rows:
             merchant_row = conn.execute(
                 "select * from merchants where id = ?", (row.get("merchant_id"),)
@@ -333,7 +336,7 @@ def v1_search_listings(
                 listing_search_result(
                     row,
                     merchant_projection(dict(merchant_row) if merchant_row is not None else None),
-                    agent_projection(dict(agent_row) if agent_row is not None else None),
+                    agent_projection(dict(agent_row) if agent_row is not None else None, now=observed_at),
                 )
             )
         _record_listing_search_event(

@@ -364,6 +364,61 @@ class ListingsSearchTest(unittest.TestCase):
 
     # ── freshness (v0.4 §7.2 / §15.1) ───────────────────────────────────────
 
+    def test_expired_heartbeat_changes_agent_status_but_preserves_searchable_products(self) -> None:
+        self._seed()
+        path = f"/v1/listings/search?owner_agent_id={self.agent_id}"
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        expired = (now - timedelta(seconds=120)).isoformat()
+        with db_session(self.db_path) as conn:
+            conn.execute(
+                "update catalog_agents set last_seen_at=?, freshness_state='fresh' where catalog_agent_id=?",
+                (expired, self.agent_id),
+            )
+        with mock.patch.dict(os.environ, {"KIWI_CATALOG_AGENT_FRESH_TTL_SECONDS": "60"}):
+            status, agent = _call_http(self.app, "GET", f"/v1/agents/{self.agent_id}")
+            self.assertEqual(status, 200)
+            self.assertEqual(agent["agent"]["freshness_state"], "stale")
+            status, listings = _call_http(self.app, "GET", path)
+            self.assertEqual(status, 200)
+            self.assertEqual(len(listings["results"]), 3)
+            for result in listings["results"]:
+                self.assertEqual(result["agent"]["freshness_state"], "stale")
+                self.assertNotIn("last_seen_at", result["agent"])
+                self.assertEqual(result["listing"]["publication_state"], "ACTIVE")
+                self.assertEqual(result["listing_freshness_state"], "FRESH")
+                self.assertTrue(result["requires_direct_confirmation"])
+            with db_session(self.db_path) as conn:
+                row = conn.execute(
+                    "select freshness_state, last_seen_at from catalog_agents where catalog_agent_id=?",
+                    (self.agent_id,),
+                ).fetchone()
+                self.assertEqual(tuple(row), ("fresh", expired))
+                conn.execute(
+                    "update catalog_agents set last_seen_at=? where catalog_agent_id=?",
+                    (now.isoformat(), self.agent_id),
+                )
+            status, resumed = _call_http(self.app, "GET", path)
+            self.assertEqual(status, 200)
+            self.assertEqual([item["agent"]["freshness_state"] for item in resumed["results"]], ["fresh"] * 3)
+            self.assertEqual(
+                [item["listing"] for item in resumed["results"]],
+                [item["listing"] for item in listings["results"]],
+            )
+
+    def test_owner_projection_respects_old_agents_and_explicit_health_states(self) -> None:
+        self._publish()
+        recent = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        for stored, seen in [("fresh", ""), ("stale", recent), ("unreachable", recent)]:
+            with self.subTest(state=stored):
+                with db_session(self.db_path) as conn:
+                    conn.execute(
+                        "update catalog_agents set freshness_state=?, last_seen_at=? where catalog_agent_id=?",
+                        (stored, seen, self.agent_id),
+                    )
+                status, reply = _call_http(self.app, "GET", f"/v1/listings/search?owner_agent_id={self.agent_id}")
+                self.assertEqual(status, 200)
+                self.assertEqual(reply["results"][0]["agent"]["freshness_state"], stored)
+
     def test_listing_does_not_expire_on_read(self) -> None:
         """上架即永久：历史 fresh_until 再旧也不会在读取时翻转/隐藏。"""
         self._publish()
