@@ -28,6 +28,7 @@ from __future__ import annotations
 import secrets
 from typing import Any
 
+from kiwi_catalog.agent_catalog.freshness import effective_freshness_state
 from kiwi_catalog.agent_catalog.state_domains import DISCOVERED
 
 _LISTING_ID_PREFIX = "lst_"
@@ -132,13 +133,15 @@ def merchant_projection(merchant_row: dict[str, Any] | None) -> dict[str, Any] |
     }
 
 
-def agent_projection(agent_row: dict[str, Any] | None) -> dict[str, Any] | None:
+def agent_projection(
+    agent_row: dict[str, Any] | None, *, now: str | None = None
+) -> dict[str, Any] | None:
     """catalog_agents 行 → 搜索结果的 agent 投影（三态域；不复制 endpoint）。"""
     if agent_row is None:
         return None
     return {
         "catalog_agent_id": str(agent_row.get("catalog_agent_id") or ""),
         "verification_level": str(agent_row.get("verification_level") or DISCOVERED),
-        "freshness_state": str(agent_row.get("freshness_state") or "fresh"),
+        "freshness_state": effective_freshness_state(agent_row, now=now),
         "administrative_state": str(agent_row.get("administrative_state") or "active"),
     }

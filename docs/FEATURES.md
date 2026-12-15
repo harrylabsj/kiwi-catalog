@@ -152,6 +152,8 @@ discovered → profile_valid → domain_verified → agent_verified → commerce
 | `freshness_state` | fresh / stale / unreachable | profile 新鲜度 |
 | `administrative_state` | active / suspended / rejected | 治理处置（终态，可经 reinstate / 重新注册恢复） |
 
+商品搜索 `/v1/listings/search` 返回的 `agent.freshness_state` 与名片接口按同一心跳时限判断。超过时限后，商品仍可被搜索，商家近期在线状态显示为 `stale`。商品本身的 `listing_freshness_state`、发布状态和内容摘要保持不变。读请求不会刷新心跳。
+
 legacy `verification_status` 保留为**折叠投影**（优先级 rejected > suspended >
 unreachable > stale > level），legacy 消费方与指标继续读它。任何写入口
 （insert / update / set_verification_status）都经 `_domains_for_legacy_status`
