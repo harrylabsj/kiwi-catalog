@@ -84,9 +84,25 @@ INSTALLATION_SCHEMA = [
     """create index if not exists opening_installations_pending on opening_installations(expires_at, opening_id)""",
 ]
 
+# workbuddy_account_links: account ↔ merchant ↔ opening 归属绑定。confirmed_at
+# NULL = 待预留，非空 = 已确认。无外键（弱引用，无级联删除）：绑定只能显式
+# 建立/释放，绝不随其他行删除而自动解绑。不凭旧意图或昵称推断归属。
+ACCOUNT_LINK_SCHEMA = [
+    """create table if not exists workbuddy_account_links (
+        account_scope text primary key not null,
+        account_id integer not null unique,
+        merchant_id text not null unique,
+        opening_id text not null unique,
+        confirmed_at integer,
+        app_id text unique,
+        created_at integer not null
+    )""",
+]
+
 SCHEMA = [
     *OPENING_SCHEMA,
     *INSTALLATION_SCHEMA,
+    *ACCOUNT_LINK_SCHEMA,
     *LAUNCH_SCHEMA,
     """
 create table if not exists catalog_agents (

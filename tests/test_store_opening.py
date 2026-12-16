@@ -984,17 +984,19 @@ class StoreOpeningTests(EnrollmentFixture):
         self.owner_post("", self.opening_request(), 409)
 
     def test_center_migration_64_preserves_existing_store_and_is_repeatable(self):
-        from kiwi_catalog.db.migrations import run_migrations
+        from kiwi_catalog.db.migrations import CURRENT_SCHEMA_VERSION, run_migrations
 
         self._create_legacy_binding()
         with db_session(self.db_path) as conn:
             before = tuple(conn.execute("select * from runtime_bindings").fetchone())
-            for table in ("opening_installations", "deployment_evidence", "opening_consents", "opening_audit", "opening_intents"):
+            for table in ("opening_installations", "deployment_evidence", "opening_consents", "opening_audit",
+                          "opening_intents", "workbuddy_account_links"):
                 conn.execute("drop table " + table)
             conn.execute("pragma user_version=64")
             for _ in range(2):
                 run_migrations(conn)
-                self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 66)
+                # 64 是历史起点；断言的是当前迁移终点（随新增迁移前移）。
+                self.assertEqual(conn.execute("pragma user_version").fetchone()[0], CURRENT_SCHEMA_VERSION)
                 self.assertEqual(tuple(conn.execute("select * from runtime_bindings").fetchone()), before)
                 self.assertEqual(conn.execute("select count(*) from opening_intents").fetchone()[0], 0)
 
@@ -1238,7 +1240,7 @@ class StoreOpeningTests(EnrollmentFixture):
             conn.rollback()
 
     def test_installation_migration_from_65_preserves_already_issued_approval(self):
-        from kiwi_catalog.db.migrations import run_migrations
+        from kiwi_catalog.db.migrations import CURRENT_SCHEMA_VERSION, run_migrations
 
         self.prepare_worker()
         self.issue()
@@ -1246,9 +1248,10 @@ class StoreOpeningTests(EnrollmentFixture):
             before = tuple(conn.execute("select * from deployment_evidence").fetchone())
             conn.execute("drop index opening_enrollment_match")
             conn.execute("drop table opening_installations")
+            conn.execute("drop table workbuddy_account_links")
             conn.execute("pragma user_version=65")
             run_migrations(conn)
-            self.assertEqual(conn.execute("pragma user_version").fetchone()[0],66)
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0],CURRENT_SCHEMA_VERSION)
             self.assertEqual(tuple(conn.execute("select * from deployment_evidence").fetchone()),before)
             self.assertIsNone(conn.execute("select 1 from opening_installations").fetchone())
         self.assertEqual(self.poll()["merchant_id"], self.merchant_id)
