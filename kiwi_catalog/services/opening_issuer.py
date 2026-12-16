@@ -20,8 +20,46 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from kiwi_catalog.a2a.enrollment_canonical import canonical_bytes, canonical_digest
 from kiwi_catalog.core.errors import ConflictError, ValidationError
 from kiwi_catalog.db.session import now_iso, open_connection
+from kiwi_catalog.services.opening_accounts import require_bound_account
 from kiwi_catalog.services.opening_center import ACTIONS, DIGEST, audit, control_lost, require_new_store
 from kiwi_catalog.services.store_opening import MAX_TTL, PURPOSE, _matches_target
+
+SCOPE = re.compile(r"sha256:[a-f0-9]{64}")
+
+
+def _intent_scope(row: sqlite3.Row) -> str | None:
+    """The stable account intent from the confirmed intent, never session or device data."""
+    try:
+        scope = json.loads(row["intent_json"]).get("workbuddy_account_scope")
+    except (ValueError, RecursionError) as exc:
+        raise ValidationError("unreadable opening intent") from exc
+    if scope is None:
+        return None
+    if not isinstance(scope, str) or not SCOPE.fullmatch(scope):
+        raise ValidationError("invalid bound account intent")
+    return scope
+
+
+def _binding(conn: sqlite3.Connection, opening: str, merchant_id: str, scope: str,
+             *, account_id: int, app_id: str | None = None) -> sqlite3.Row:
+    """Recheck the confirmed account link on this exact opening, merchant,
+    account and application.
+
+    The verification itself is require_bound_account: no return value on
+    success, a raised error on any mismatch. There is no fallback path and no
+    way to skip the check. A missing, foreign or repointed binding must fail
+    here: an account is never moved to a different application by a later
+    request.
+    """
+    require_bound_account(conn, opening, merchant_id, scope)
+    row = conn.execute(
+        "select * from workbuddy_account_links where opening_id=? and merchant_id=? and account_scope=?",
+        (opening, merchant_id, scope),
+    ).fetchone()
+    if (row is None or int(row["account_id"]) != int(account_id)
+            or (app_id is not None and row["app_id"] != app_id)):
+        raise ConflictError("confirmed account binding required")
+    return row
 
 
 def _verify(key: str, signature: str, document: dict[str, Any]) -> bool:
@@ -107,6 +145,13 @@ def _prepare_approval(conn: sqlite3.Connection, evidence: dict[str, Any], digest
     intent = json.loads(row["intent_json"])
     if canonical_digest(intent) != row["intent_digest"]:
         raise ConflictError("opening intent changed")
+    scope = _intent_scope(row)
+    if scope is not None:
+        # A bound opening can never be issued through the direct legacy path
+        # without the confirmed account link locked to this application and
+        # this exact account.
+        _binding(conn, opening, row["merchant_id"], scope,
+                 account_id=row["account_id"], app_id=evidence["app_id"])
     prior = conn.execute("select * from deployment_evidence where opening_id=? or enrollment_id=? "
                          "or deployment_id=?", (opening, evidence["enrollment_id"], evidence["deployment_id"])).fetchone()
     if prior:

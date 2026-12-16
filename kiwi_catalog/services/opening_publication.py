@@ -22,7 +22,7 @@ from kiwi_catalog.services.enrollments import verify_opening_binding_owner
 from kiwi_catalog.services.opening_center import audit, control_lost
 from kiwi_catalog.services.opening_channel import request_signature
 from kiwi_catalog.services.opening_installation import SignerUnavailable, _original, _validate
-from kiwi_catalog.services.opening_issuer import _envelope, _verify
+from kiwi_catalog.services.opening_issuer import _binding, _envelope, _intent_scope, _verify
 
 PURPOSE = "kiwi.workbuddy-first-publication.v1"
 UNVERIFIED = "original application control not verified"
@@ -73,6 +73,13 @@ def _snapshot(conn: sqlite3.Connection, agent: str, binding_id: str,
     receipt = json.loads(record["receipt_json"])
     _validate(receipt, record["receipt_signature"])
     owner = _original(conn, receipt)
+    scope = _intent_scope(owner)
+    if scope is not None:
+        # First publication of a bound opening requires the confirmed account
+        # link, still pointed at the receipt's original application and this
+        # exact account.
+        _binding(conn, opening, owner["merchant_id"], scope,
+                 account_id=owner["account_id"], app_id=receipt["app_id"])
     proof = json.loads(record["approval_json"])
     digest = canonical_digest(receipt)
     _required(all(receipt[k] == enrollment[k] for k in ("runtime_origin", "key_thumbprint", "generation", "service_epoch")))

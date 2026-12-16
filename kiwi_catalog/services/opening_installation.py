@@ -23,12 +23,15 @@ from typing import Any, Literal
 from kiwi_catalog.a2a.enrollment_canonical import canonical_bytes, canonical_digest
 from kiwi_catalog.core.errors import ConflictError, ValidationError
 from kiwi_catalog.db.session import now_iso, open_connection
+from kiwi_catalog.services.opening_accounts import require_bound_account
 from kiwi_catalog.services.opening_center import DIGEST, audit, control_lost, require_new_store
-from kiwi_catalog.services.opening_issuer import _commit_approval, _prepare_approval, _verify
+from kiwi_catalog.services.opening_issuer import (_binding, _commit_approval, _intent_scope,
+                                                  _prepare_approval, _verify)
 from kiwi_catalog.services.verification_queue_ownership import acquire_worker_lock
 from kiwi_catalog.services.store_opening import MAX_TTL
 
 PURPOSE = "kiwi.workbuddy-installation.v1"
+PURPOSE_V2 = "kiwi.workbuddy-installation.v2"
 _IDS = ("app_id", "deployment_id", "merchant_id")
 _DIGESTS = ("opening_ref", "key_thumbprint", "card_digest")
 _NUMBERS = ("generation", "service_epoch", "issued_at", "expires_at")
@@ -47,10 +50,17 @@ def _validate(receipt: dict[str, Any], signature: str) -> None:
             or not DIGEST.fullmatch(artifact) or not base.startswith("https://")
             or not _verify(host, signature, receipt)):
         raise ValidationError("trusted signed installation required")
-    fixed = {"purpose": PURPOSE, "audience": base, "inventory_scope": "account", "inventory_complete": True,
+    purpose = receipt.get("purpose")
+    if purpose not in (PURPOSE, PURPOSE_V2):
+        raise ValidationError("unsupported installation purpose")
+    fixed = {"purpose": purpose, "audience": base, "inventory_scope": "account", "inventory_complete": True,
              "prior_stores": 0, "control_verified": True, "installed": True,
              "artifact_digest": artifact, "running_digest": artifact}
-    if (set(receipt) != set(fixed).union(_IDS, _DIGESTS, _NUMBERS, {"runtime_origin"})
+    fields = set(fixed).union(_IDS, _DIGESTS, _NUMBERS, {"runtime_origin"})
+    if purpose == PURPOSE_V2:
+        # v1 receipts stay exactly as before; only the bound mode adds the field.
+        fields.add("account_scope")
+    if (set(receipt) != fields
             or any(type(receipt[k]) is not type(v) or receipt[k] != v for k, v in fixed.items())
             or any(not isinstance(receipt[k], str) or not re.fullmatch("[A-Za-z0-9_-]{1,128}", receipt[k])
                    for k in _IDS)
@@ -59,8 +69,22 @@ def _validate(receipt: dict[str, Any], signature: str) -> None:
             or not isinstance(receipt["runtime_origin"], str)
             or not re.fullmatch(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.app\.workbuddy\.host",
                                 receipt["runtime_origin"])
-            or not receipt["issued_at"] < receipt["expires_at"] <= receipt["issued_at"] + MAX_TTL):
+            or not receipt["issued_at"] < receipt["expires_at"] <= receipt["issued_at"] + MAX_TTL
+            or purpose == PURPOSE_V2
+            and (not isinstance(receipt["account_scope"], str)
+                 or not re.fullmatch(r"sha256:[a-f0-9]{64}", receipt["account_scope"]))):
         raise ValidationError("invalid installation evidence")
+
+
+def _require_scope(row: sqlite3.Row, receipt: dict[str, Any]) -> str | None:
+    """The receipt's binding mode is fixed by the confirmed intent, not by the caller."""
+    scope = _intent_scope(row)
+    if scope is None:
+        if receipt["purpose"] != PURPOSE:
+            raise ValidationError("this opening does not accept account binding")
+    elif receipt["purpose"] != PURPOSE_V2 or receipt.get("account_scope") != scope:
+        raise ValidationError("bound opening requires a matching v2 installation")
+    return scope
 
 
 def _original(conn: sqlite3.Connection, receipt: dict[str, Any], *, for_hold: bool = False) -> sqlite3.Row:
@@ -178,6 +202,7 @@ def record_installation(db_path: str | Path, receipt: dict[str, Any], signature:
                 return outcome
         row = _original(conn, receipt, for_hold=control_loss is not None)
         opening = row["opening_id"]
+        scope = _require_scope(row, receipt)
         encoded = canonical_bytes(receipt).decode()
         fields = (opening, receipt["deployment_id"], receipt["app_id"],
                   receipt["runtime_origin"], receipt["key_thumbprint"])
@@ -188,6 +213,11 @@ def record_installation(db_path: str | Path, receipt: dict[str, Any], signature:
         if prior:
             if prior["opening_id"] != opening or prior["receipt_json"] != encoded or prior["signature"] != signature:
                 raise ConflictError("installation already assigned")
+            if scope is not None:
+                # The binding stays pointed at its original application, even
+                # on an identical retry of the same signed receipt.
+                _binding(conn, opening, row["merchant_id"], scope,
+                         account_id=row["account_id"], app_id=receipt["app_id"])
             if control_loss is not None:
                 return _hold(conn, opening, receipt, control_loss)
             if control_lost(conn, opening):
@@ -207,6 +237,22 @@ def record_installation(db_path: str | Path, receipt: dict[str, Any], signature:
         conn.execute("insert into opening_installations(opening_id,deployment_id,app_id,runtime_origin,"
                      "key_thumbprint,opening_ref,receipt_json,signature,expires_at) values(?,?,?,?,?,?,?,?,?)",
                      (*fields, receipt["opening_ref"], encoded, signature, receipt["expires_at"]))
+        if scope is not None:
+            # The binding row was reserved at creation and confirmed with the
+            # original opening: it already exists here with app_id NULL, so
+            # never insert a new one. In the same transaction, verify the
+            # exact identity first, then point the row at this application
+            # under precise conditions. Anything other than exactly one
+            # updated row fails and rolls the whole installation back.
+            require_bound_account(conn, opening, row["merchant_id"], scope)
+            updated = conn.execute(
+                "update workbuddy_account_links set app_id=? "
+                "where opening_id=? and account_scope=? and account_id=? and merchant_id=? "
+                "and confirmed_at is not null and app_id is null",
+                (receipt["app_id"], opening, scope, row["account_id"], row["merchant_id"]),
+            ).rowcount
+            if updated != 1:
+                raise ConflictError("account binding conflict")
         audit(conn, opening, "installation_recorded", canonical_digest(receipt))
         # A loss notification can overtake the original delivery. Reserve its
         # exact installation and hold it in the same transaction, or neither.
@@ -238,6 +284,10 @@ def _proposal(conn: sqlite3.Connection, opening_ref: str,
         raise ConflictError("installation changed")
     row = _original(conn, receipt)
     opening = row["opening_id"]
+    scope = _require_scope(row, receipt)
+    if scope is not None:
+        _binding(conn, opening, row["merchant_id"], scope,
+                 account_id=row["account_id"], app_id=receipt["app_id"])
     digest = canonical_digest(receipt)
     if saved["opening_id"] != opening or not conn.execute(
         "select 1 from opening_audit where opening_id=? and event='installation_recorded' and digest=?",
@@ -271,7 +321,9 @@ def _proposal(conn: sqlite3.Connection, opening_ref: str,
         raise ConflictError("unique pending original device required")
     # Derive the internal identifiers only from the verified reservation and
     # signed device record. Seal the digest of the actual signed receipt.
-    evidence = {k: v for k, v in receipt.items() if k != "opening_ref"}
+    # The issuer envelope carries no host binding field; the account link is
+    # verified separately against the recorded receipt.
+    evidence = {k: v for k, v in receipt.items() if k not in ("opening_ref", "account_scope")}
     evidence.update(purpose="kiwi.workbuddy-deployment.v1", opening_id=opening,
                     enrollment_id=device["enrollment_id"], account_id=row["account_id"],
                     intent_digest=row["intent_digest"])

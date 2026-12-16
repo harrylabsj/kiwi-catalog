@@ -31,7 +31,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-CURRENT_SCHEMA_VERSION = 66
+CURRENT_SCHEMA_VERSION = 67
 
 
 @dataclass(frozen=True)
@@ -2227,6 +2227,13 @@ def migration_066_opening_installations(conn: sqlite3.Connection) -> None:
                  "(runtime_origin, key_thumbprint, created_at)")
 
 
+def migration_067_workbuddy_account_links(conn: sqlite3.Connection) -> None:
+    from kiwi_catalog.db.models import ACCOUNT_LINK_SCHEMA
+
+    for ddl in ACCOUNT_LINK_SCHEMA:
+        conn.execute(ddl)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "agent_catalog", migration_001_agent_catalog),
     Migration(2, "agent_catalog_register_limits", migration_002_agent_catalog_register_limits),
@@ -2294,6 +2301,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(64, "merchant_launch", migration_064_merchant_launch),
     Migration(65, "opening_center", migration_065_opening_center),
     Migration(66, "opening_installations", migration_066_opening_installations),
+    Migration(67, "workbuddy_account_links", migration_067_workbuddy_account_links),
 )
 
 

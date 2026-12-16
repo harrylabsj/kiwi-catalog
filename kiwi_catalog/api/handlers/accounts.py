@@ -1004,7 +1004,12 @@ def authorize_enrollment(
 
 def store_opening(db_path: str | Path, payload: dict[str, Any], operation: str,
                   opening_id: str = "") -> dict[str, Any]:
-    """Cookie-only owner channel. The issuer and host evidence have no HTTP route."""
+    """Cookie-only owner channel. The issuer and host evidence have no HTTP route.
+
+    可选 ``workbuddy_identity``（新账号绑定模式）随 body 透传给
+    ``opening_center.owner_operation``，在事务内验签；本 handler 不自行信任
+    任何自报身份。
+    """
     import os
     from urllib.parse import urlsplit
 
@@ -1019,6 +1024,10 @@ def store_opening(db_path: str | Path, payload: dict[str, Any], operation: str,
         if not base.startswith("https://") or base != "https://" + urlsplit(base).netloc or payload.get("_origin") != base:
             raise PermissionDenied("same-origin owner confirmation required")
     body = {key: val for key, val in payload.items() if not key.startswith("_")}
+    # workbuddy_identity 仅作为整体验证入口透传：结构与签名由
+    # opening_center._intent → opening_accounts.verify_identity 在事务内核验，
+    # 其中 account_scope 为不透明摘要，open_id/密钥不进入日志。默认关（兼容旧路径），
+    # KIWI_CATALOG_REQUIRE_WORKBUDDY_IDENTITY=1 时由服务层强制。
     with db_session(db_path) as conn:
         conn.execute("begin" if operation == "read" else "begin immediate")
         account = accounts_service.resolve_session(conn, token, read_only=operation == "read")

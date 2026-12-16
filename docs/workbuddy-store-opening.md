@@ -1,5 +1,50 @@
 # WorkBuddy 新店接入许可
 
+## WorkBuddy 账号绑定模式（kiwi.workbuddy-account.v1）
+
+`POST /v1/accounts/store-openings` 的原有 JSON 允许多一个可选字段
+`workbuddy_identity: {proof, signature}`：
+
+- `proof` 必须恰好为 `{purpose: "kiwi.workbuddy-account.v1", audience: 当前 Catalog 的规范 HTTPS
+  origin, account_scope: "sha256:<64 位小写 hex>", merchant_id: 原商家 ID, request_id: 原请求正文
+  request_id, issued_at: 整数秒, expires_at: 整数秒}`，有效期不超过 300 秒；`audience` 须等于
+  `KIWI_CATALOG_PUBLIC_BASE_URL` 的规范 HTTPS origin（小写主机名、无末尾斜杠、路径、查询、用户信息，
+  默认端口 `:443` 省略），不是其他来源；
+- `signature` 是可信宿主对 `canonical_bytes(proof)` 的 Ed25519 签名（128 位小写 hex），用
+  `KIWI_CATALOG_OPENING_HOST_PUBLIC_KEY_HEX` 验签（沿用可信宿主签署的独立用途证明，不能复用
+  Catalog issuer 私钥）；未配置该密钥、密钥格式异常或与已配置的
+  `KIWI_CATALOG_OPENING_PUBLIC_KEY_HEX` 相同或该 issuer 公钥格式异常时，验签不可用，fail-closed
+  拒绝；所有密钥和证明数据异常只返回通用错误，不泄漏密钥或请求内容；
+- `account_scope` 是统一真实 WorkBuddy 客户端生成的 `sha256:` + `SHA256(JSON.stringify([clientId,
+  open_id]))`，其中 `clientId` 是该 WorkBuddy 客户端的真实 clientId，不是用途常量
+  `kiwi.workbuddy-account.v1`；其稳定性由可信宿主证明保证。不含会话或设备绑定。原始 `open_id`、
+  code、密钥不进入请求、数据库或日志。
+
+环境变量 `KIWI_CATALOG_REQUIRE_WORKBUDDY_IDENTITY=1` 时新申请缺证明拒绝，且不得用旧的未确认
+意图确认绕过；缺省时兼容未绑定的旧路径。已预留或绑定的账号或商家始终禁止降级到旧模式。
+
+生命周期（均在 `owner_operation` 事务内）：创建时在 `workbuddy_account_links` 预留
+（`confirmed_at` 与 `app_id` 均为 NULL，尚未确定具体应用）；店主本人确认原单时写入
+`confirmed_at`。只有随后登记经核验的实际安装回执时，才在这条已确认绑定上锁定真实 `app_id`；
+即账号绑定经本人确认、且应用部署验证通过后才完成激活。撤回未确认原单只释放该预留，确认后的双向绑定
+在撤回、过期和部署失败时保留。`account_scope`、`account_id`、`merchant_id`、`opening_id` 及非空
+`app_id` 均由数据库保持唯一，保留现存绑定与双向唯一；并发双方由数据库唯一约束兜底，冲突提示安全且
+无跨账号信息；同一请求同一内容幂等。已确认绑定仅在原单明确撤销、从未锁定 `app_id`、未发生安装或
+签发且新的同一 (账号、商家、scope) 申请完全一致时，才可移到新申请并保留原 `confirmed_at`；新申请
+仍需本人单独确认，撤回新申请不释放此前已确认绑定。不许换号、未撤销重建或复用过期授权。
+
+稳定意图摘要只纳入 `workbuddy_account_scope`，不含原签名与时戳；新开店意图因此区分新旧绑定模式。
+原单重读响应按已认证原单 `intent_json` 中落库的 `workbuddy_account_scope` 返回
+`workbuddy_account_ref`（`sha256:` + 64 位 hex），即使未确认预留已随撤回收回、原单已撤销或原账号
+已重新申请，原登录人仍能读回；不会把历史原单变为 v1，也不会向其他账号泄露。未撤销原单的预留或绑定
+信息缺失、或其 scope、`account_id`、`merchant_id` 与原意图不一致时直接拒绝，不会仅凭填入一个引用
+通过。旧单（原意图未落库该字段）无此字段。新模式 installation receipt 为
+`kiwi.workbuddy-installation.v2`，在 v1 正文字段基础上仅增加 `account_scope`；安装侧经
+`opening_accounts.require_bound_account(conn, opening_id, merchant_id, account_scope)` 只核对已
+确认的同一原申请、原商家、原账号及平台身份，不一致一律安全拒绝。
+绑定不能授予经营写入；v1 路径必须继续核验唯一应用、完整清单、当前管理权与运行版本等原有要求。
+默认不开生产开关，禁止修改已有数据库。
+
 此路径是本地开发候选。Catalog 默认不接受自动开店许可。没有可信签发方时，设备请求继续停留在待授权状态。
 
 ## 授权边界

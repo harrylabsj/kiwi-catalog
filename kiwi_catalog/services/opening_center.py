@@ -53,8 +53,22 @@ def require_new_store(conn: sqlite3.Connection, merchant: str, enrollment: str =
         raise ConflictError("resolve existing store or enrollment first")
 
 
+IDENTITY_ENV = "KIWI_CATALOG_REQUIRE_WORKBUDDY_IDENTITY"
+
+
+def _identity_required() -> bool:
+    return os.environ.get(IDENTITY_ENV, "0") == "1"
+
+
+def _base_origin() -> str:
+    return os.environ.get("KIWI_CATALOG_PUBLIC_BASE_URL", "").rstrip("/")
+
+
 def _intent(body: dict[str, Any], account: dict[str, Any]) -> dict[str, Any]:
-    if not {"request_id", "profile"} <= set(body) <= {"request_id", "profile", "batch"}:
+    from kiwi_catalog.services.opening_accounts import verify_identity
+
+    if not {"request_id", "profile"} <= set(body) <= {"request_id", "profile", "batch",
+                                                      "workbuddy_identity"}:
         raise ValidationError("expected request_id, profile and optional batch")
     request = body["request_id"]
     profile = body["profile"]
@@ -78,8 +92,18 @@ def _intent(body: dict[str, Any], account: dict[str, Any]) -> dict[str, Any]:
                 or not isinstance(batch["digest"], str) or not DIGEST.fullmatch(batch["digest"])
                 or type(batch["rows"]) is not int or not 0 < batch["rows"] <= 1048576):
             raise ValidationError("expected file digest, row count and optional visible worksheet number")
-    return {"purpose": "kiwi.opening-intent.v1", "account_id": account["account_id"],
-            "merchant_id": account["merchant_id"], "actions": list(ACTIONS), **body}
+    intent: dict[str, Any] = {"purpose": "kiwi.opening-intent.v1", "account_id": account["account_id"],
+                              "merchant_id": account["merchant_id"], "actions": list(ACTIONS),
+                              "request_id": body["request_id"], "profile": body["profile"]}
+    if "batch" in body:
+        intent["batch"] = body["batch"]
+    if "workbuddy_identity" in body:
+        # Only the opaque, host-verified account scope enters the stable intent
+        # digest; the proof signature and timestamps never do.
+        intent["workbuddy_account_scope"] = verify_identity(
+            body["workbuddy_identity"], _base_origin(), account["merchant_id"],
+            body["request_id"])
+    return intent
 
 
 def _require_intake() -> None:
@@ -89,6 +113,15 @@ def _require_intake() -> None:
 
 
 def _create(conn: sqlite3.Connection, account: dict[str, Any], body: dict[str, Any]) -> str:
+    from kiwi_catalog.services.opening_accounts import downgrade_blocked, reserve
+
+    if _identity_required() and "workbuddy_identity" not in body:
+        raise ConflictError("verified workbuddy identity required for new openings")
+    if "workbuddy_identity" not in body and downgrade_blocked(conn, account["account_id"],
+                                                              account["merchant_id"]):
+        # An account or merchant that already reserved or bound a workbuddy
+        # identity can never fall back to the pre-binding path.
+        raise ConflictError("this account or merchant already uses workbuddy account binding")
     intent = _intent(body, account)
     digest = canonical_digest(intent)
     prior = conn.execute("select opening_id,intent_digest from opening_intents where account_id=? and request_id=?",
@@ -108,6 +141,13 @@ def _create(conn: sqlite3.Connection, account: dict[str, Any], body: dict[str, A
                  "intent_digest,created_at) values(?,?,?,?,?,?,?)",
                  (opening, merchant, account["account_id"], body["request_id"], json.dumps(intent),
                   digest, int(time.time())))
+    if "workbuddy_identity" in body:
+        # Same transaction as the intent: reserves the link row with app_id
+        # NULL until a verified installation records the real application
+        # after the owner confirms the original opening; a database uniqueness
+        # race is a safe refusal.
+        reserve(conn, opening, merchant, account["account_id"], intent["workbuddy_account_scope"])
+        audit(conn, opening, "workbuddy_account_reserved", intent["workbuddy_account_scope"])
     audit(conn, opening, "created", digest)
     return opening
 
@@ -208,8 +248,27 @@ def _view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
             status = "awaiting_deployment"
     receipt = _published_deployment(conn, row, evidence) if status == "published" and evidence else None
     deployment = _deployment_projection(receipt) if receipt else None
+    from kiwi_catalog.services.opening_accounts import reservation as account_link
+    bound = account_link(conn, opening)
+    scope = intent.get("workbuddy_account_scope")
+    if scope is not None:
+        # workbuddy_account_ref 从已认证原单落库的 workbuddy_account_scope 回读：
+        # 未确认预留随撤回释放或原账号另行申请后，原单仍向原登录人返回此引用。
+        # 未撤销原单的预留缺失或字段不符时必须停止，不能仅凭意图值填引用通过。
+        if not isinstance(scope, str) or not DIGEST.fullmatch(scope):
+            raise ConflictError("workbuddy account reservation does not match the opening intent")
+        if bound is not None and (
+                bound["account_scope"] != scope
+                or int(bound["account_id"]) != int(row["account_id"])
+                or bound["merchant_id"] != row["merchant_id"]):
+            raise ConflictError("workbuddy account reservation does not match the opening intent")
+        if row["canceled_at"] is None and bound is None:
+            raise ConflictError("workbuddy account reservation missing")
+    elif bound is not None:
+        raise ConflictError("workbuddy account reservation does not match the opening intent")
     return {"__no_store__": True, "opening_id": opening, "intent_digest": row["intent_digest"], "status": status,
             **({"deployment_ref": deployment["deployment_ref"], "installation": deployment["installation"]} if deployment else {}),
+            **({"workbuddy_account_ref": scope} if scope is not None else {}),
             **({"control_review_required": True} if held else {}),
             **({"signing_pending": True} if signing and status == "awaiting_device" else {}),
             "request_ref": canonical_digest(["kiwi.opening-request.v1", row["merchant_id"], row["request_id"]]),
@@ -235,11 +294,24 @@ def owner_operation(conn: sqlite3.Connection, account: dict[str, Any], operation
         if view["status"] in ("canceled", "expired", "needs_review"):
             raise ConflictError("opening cannot be confirmed")
         if view["status"] == "awaiting_consent":
+            intent = json.loads(row["intent_json"])
+            if "workbuddy_account_scope" not in intent and _identity_required():
+                # A pre-binding intent may not be confirmed to dodge the new-mode gate;
+                # reject before writing any consent row.
+                raise ConflictError("verified workbuddy identity required for this opening")
             _require_intake()
             require_new_store(conn, row["merchant_id"])
             now = int(time.time())
             conn.execute("insert into opening_consents(opening_id,intent_digest,confirmed_at,expires_at) "
                          "values(?,?,?,?)", (opening, row["intent_digest"], now, now + CONSENT_TTL))
+            if "workbuddy_account_scope" in intent:
+                # The owner's own confirmation is the only path that fixes the
+                # reservation (confirmed_at); app_id is locked later by a
+                # verified installation.
+                from kiwi_catalog.services.opening_accounts import confirm as confirm_link
+                confirm_link(conn, opening)
+                audit(conn, opening, "workbuddy_account_confirmed",
+                      intent["workbuddy_account_scope"])
             audit(conn, opening, "confirmed", row["intent_digest"])
     elif operation == "cancel" and row["canceled_at"] is None:
         from kiwi_catalog.services.store_opening import _cancel_before_publication
@@ -251,5 +323,9 @@ def owner_operation(conn: sqlite3.Connection, account: dict[str, Any], operation
                 raise ConflictError("missing original enrollment")
             _cancel_before_publication(conn, device, json.loads(link["approval_json"]))
         conn.execute("update opening_intents set canceled_at=? where opening_id=?", (int(time.time()), opening))
+        # Withdrawal of an unconfirmed original releases only the reservation;
+        # a confirmed binding survives withdrawal, expiry and deployment failure.
+        from kiwi_catalog.services.opening_accounts import release as release_link
+        release_link(conn, opening)
         audit(conn, opening, "canceled", row["intent_digest"])
     return owner_operation(conn, account, "read", opening, {})
