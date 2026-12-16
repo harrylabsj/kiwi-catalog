@@ -14,3 +14,10 @@ targetRules = ["generic-api-key"]
 condition = "AND"
 paths = ['(^|/)kiwi_catalog/services/accounts\.py$']
 regexes = ['^_PBKDF2_ITERATIONS$']
+
+[[allowlists]]
+description = "False positive: Ed25519PrivateKey is a Python type name in tests/test_opening_accounts.py (lines 146 and 215), not a credential"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['(^|/)tests/test_opening_accounts\.py$']
+regexes = ['^Ed25519PrivateKey$']
