@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### 0.5.37 — 2026-12-16
+
+- **WorkBuddy 账号绑定**：店主本人确认后建立 WorkBuddy 账号与商家账号的双向唯一关联；只有随后登记经核验的安装回执，才锁定真实 app_id。账号、商家、scope 与 opening 的唯一性由数据库约束兜底。默认不要求 `KIWI_CATALOG_REQUIRE_WORKBUDDY_IDENTITY`，旧路径保留；已预留或绑定的账号或商家不能降级到旧路径。
+- **只读安装状态查询**：新增 `kiwi-catalog-opening-status`，供受信宿主按 `opening_ref` 查询安装所在阶段（含 `signing_pending` 与 `control_review_required`）；无网络接口、无写入。
+- **升级用只读投影**：已发布且原绑定仍有效时，开店原单返回 `deployment_ref` 与 `installation` 投影，供升级时与平台应用管理记录交叉核对；投影不授予权限。
+- **数据库升级至 v67**（新增 `workbuddy_account_links` 关联表）。升级前请备份并验证恢复，旧版不能直接打开新版数据库；升级不会自动开启绑定开关。
+
 ### 0.5.36
 
 - 商品搜索使用与商家名片相同的心跳时限。心跳过期时仍可搜索已发布商品，商家状态显示为 `stale`。
