@@ -77,7 +77,7 @@ class ServiceStatusApiTest(unittest.TestCase):
                 account_id=int(acct["account_id"]),
                 merchant_id=merchant_id,
                 scope="catalog:read",
-                now="2026-09-28T00:00:00+00:00",
+                now=datetime.now(UTC).replace(microsecond=0).isoformat(),
             )
             conn.commit()
         return issued["access_token"]
@@ -88,6 +88,7 @@ class ServiceStatusApiTest(unittest.TestCase):
         endpoint = "/v1/accounts/me/launch"
         auth = "Bearer " + self.tokens["mkt_a"]
         self.assertEqual(_call_http(self.app, "POST", endpoint, b"{}", authorization=auth)[0], 403)
+        self.assertEqual(_call(self.app, auth)[1]["account"]["merchant_name"], "A 商家")
         self.assertIsNone(_call(self.app, auth)[1]["first_product"]["started_at"])
         self.assertEqual(_call(self.app, auth)[1]["catalog_store_state"], "no_catalog_record")
         with db_session(self.db_path) as conn:
