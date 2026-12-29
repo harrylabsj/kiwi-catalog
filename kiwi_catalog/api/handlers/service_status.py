@@ -111,7 +111,7 @@ def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, An
         if not conn.in_transaction:
             conn.execute("begin")
         account = conn.execute(
-            "select merchant_id,email_verified,status from merchant_accounts where account_id=? and merchant_id=?",
+            "select merchant_id,merchant_name,email_verified,status from merchant_accounts where account_id=? and merchant_id=?",
             (int(identity["account_id"]), merchant_id),
         ).fetchone()
         if account is None:
@@ -257,6 +257,7 @@ def service_status(db_path: str | Path, payload: dict[str, Any]) -> dict[str, An
             "account": {
                 "merchant_id": merchant_id,
                 "email_verified": bool(account["email_verified"]),
+                "merchant_name": str(account["merchant_name"] or ""),
             },
             "onboarding": {
                 "status": enrollment_status,
