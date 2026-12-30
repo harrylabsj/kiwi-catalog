@@ -217,9 +217,9 @@ class DeadlineTests(unittest.TestCase):
             (ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_3),
         ):
             with self.subTest(initial=initial):
-                def eager_default(handler):
+                def eager_default(handler, *, minimum=initial):
                     ctx = ssl.create_default_context()
-                    ctx.minimum_version = initial
+                    ctx.minimum_version = minimum
                     original(handler, context=ctx)
 
                 with mock.patch.object(f.urllib.request.HTTPSHandler, "__init__", eager_default):
