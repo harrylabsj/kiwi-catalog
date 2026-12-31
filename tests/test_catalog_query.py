@@ -49,6 +49,7 @@ from kiwi_catalog.db.migrations import (
     migration_001_agent_catalog,
     migration_008_three_state_domains,
     migration_009_shadow_tables,
+    migration_033_cloud_card_store,
 )
 
 
@@ -59,6 +60,7 @@ def conn() -> Iterator[sqlite3.Connection]:
     migration_001_agent_catalog(c)
     migration_008_three_state_domains(c)
     migration_009_shadow_tables(c)
+    migration_033_cloud_card_store(c)
     c.commit()
     yield c
     c.close()

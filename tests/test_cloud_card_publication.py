@@ -496,6 +496,29 @@ class CloudCardPublicationTest(unittest.TestCase):
         self.assertEqual(card["name"], "Kiwi A2A Merchant")
 
     # ── T036：撤回 → 410；暂停 → 仍可读 ───────────────────────────
+    def test_withdrawn_card_excluded_before_search_pagination(self) -> None:
+        from kiwi_catalog.api.handlers.agent_catalog import v1_search_agents
+        from kiwi_catalog.services.agent_catalog import search_catalog_agents
+
+        def found():
+            return [r["catalog_agent_id"] for r in v1_search_agents(
+                self.db_path, {"q": "M3 Merchant", "limit": "1"}
+            )["results"]]
+
+        self.assertEqual(self._publish()[0], 200)
+        self.assertEqual(self._activate(revision=1, expected_revision=0)[0], 200)
+        self.assertEqual(found(), [self.catalog_agent_id])
+        self.assertEqual(self._set_state("PAUSED", expected_revision=1)[0], 200)
+        self.assertEqual(found(), [self.catalog_agent_id])
+        self.assertEqual(self._set_state("WITHDRAWN", expected_revision=1)[0], 200)
+        self.assertEqual(found(), [])
+        self.assertEqual(v1_search_agents(self.db_path, {"merchant_id": "mkt_m3_1"})["results"], [])
+        with db_session(self.db_path) as conn:
+            self.assertEqual(search_catalog_agents(conn, q="M3 Merchant")["results"], [])
+            self.assertIsNotNone(conn.execute(
+                "select 1 from catalog_agents where catalog_agent_id=?", (self.catalog_agent_id,)
+            ).fetchone())
+
     def test_withdraw_returns_410_and_pause_keeps_card_readable(self) -> None:
         self.assertEqual(self._publish()[0], 200)
         self.assertEqual(self._activate(revision=1, expected_revision=0)[0], 200)
