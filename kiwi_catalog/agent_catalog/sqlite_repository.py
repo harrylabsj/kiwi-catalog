@@ -494,6 +494,13 @@ def search_catalog_agents(
     params: list[Any] = []
 
     # ── hard filters ────────────────────────────────────────────────────
+    # Withdrawn cards must not be rediscovered through either public search
+    # route. Apply before keyset pagination, preserving paused and non-cloud agents.
+    clauses.append(
+        "NOT EXISTS (SELECT 1 FROM card_publications cp "
+        "WHERE cp.catalog_agent_id = ca.catalog_agent_id AND cp.publication_state = 'WITHDRAWN')"
+    )
+
     if hosting_mode:
         clauses.append("ca.hosting_mode = ?")
         params.append(hosting_mode)
