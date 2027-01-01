@@ -210,6 +210,25 @@ class DeadlineTests(unittest.TestCase):
         dial.assert_not_called()
         self.assertEqual(context.minimum_version, ssl.TLSVersion.MINIMUM_SUPPORTED)
 
+    def test_opener_hardens_handler_default_and_preserves_stricter_tls(self):
+        original = f.urllib.request.HTTPSHandler.__init__
+        for initial, expected in (
+            (ssl.TLSVersion.MINIMUM_SUPPORTED, ssl.TLSVersion.TLSv1_2),
+            (ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_3),
+        ):
+            with self.subTest(initial=initial):
+                def eager_default(handler, *, minimum=initial):
+                    ctx = ssl.create_default_context()
+                    ctx.minimum_version = minimum
+                    original(handler, context=ctx)
+
+                with mock.patch.object(f.urllib.request.HTTPSHandler, "__init__", eager_default):
+                    opener = f._build_opener("127.0.0.1", "localhost", 443, 0, lambda _: None)
+                handler = next(h for h in opener.handlers if isinstance(h, f.urllib.request.HTTPSHandler))
+                self.assertEqual(handler._context.minimum_version, expected)
+                self.assertTrue(handler._context.check_hostname)
+                self.assertEqual(handler._context.verify_mode, ssl.CERT_REQUIRED)
+
     def test_verified_tls_header_and_chunk(self):
         with tempfile.TemporaryDirectory() as directory:
             key = Path(directory) / "key.pem"

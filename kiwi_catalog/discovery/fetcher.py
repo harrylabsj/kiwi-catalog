@@ -576,7 +576,14 @@ def _build_opener(
     )
 
     opener = urllib.request.OpenerDirector()
-    opener.add_handler(_Handler())
+    # Some Python builds create a default context in HTTPSHandler before
+    # HTTPSConnection is constructed. This handler is private to this opener.
+    # Harden its own default too, without mutating caller-supplied contexts.
+    handler = _Handler()
+    context = getattr(handler, "_context", None)
+    if context is not None and context.minimum_version < ssl.TLSVersion.TLSv1_2:
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+    opener.add_handler(handler)
     opener.add_handler(urllib.request.UnknownHandler())
     opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
     opener.add_handler(redirect_handler)
