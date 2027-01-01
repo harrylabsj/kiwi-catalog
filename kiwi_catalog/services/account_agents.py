@@ -28,9 +28,10 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import sqlite3
-from typing import Any
+from typing import Any, cast
 
 from kiwi_catalog.agent_catalog.sqlite_repository import (
     append_catalog_audit,
@@ -442,6 +443,12 @@ def set_my_card_state(
     from kiwi_catalog.a2a.card_store import activate_card, set_publication_state
 
     if action == "resume":
+        previous = conn.execute(
+            "select publication_state from card_publications where catalog_agent_id = ?",
+            (agent_id,),
+        ).fetchone()
+        previous_state = str(previous["publication_state"]) if previous is not None else ""
+        now = now_iso()
         # 恢复 = 重新激活当前版本（revision == expected_revision，即只允许
         # 把「当前活动版本」切回 ACTIVE；etag 由核心重算，与运行时 /publish 一致）
         result = activate_card(
@@ -450,13 +457,108 @@ def set_my_card_state(
             revision=expected_revision,
             expected_revision=expected_revision,
             actor=actor,
-            now=now_iso(),
+            now=now,
         )
         event = "card_publication_resumed"
         details: dict[str, Any] = {
             "active_revision": result["active_revision"],
             "etag": result["etag"],
         }
+        # Explicit pause/withdraw cancels the bound enrollment so runtime retries
+        # cannot override merchant governance. A portal resume of an inactive
+        # card restores that same enrollment only when it is still bound to an
+        # active runtime binding and matches the resumed card digest; unbound or
+        # stale enrollment authorizations stay canceled.
+        restored_enrollment_id = ""
+        if (
+            previous_state in ("PAUSED", "WITHDRAWN")
+            and str(row.get("administrative_state") or "") == "active"
+        ):
+            version = conn.execute(
+                "select digest from agent_card_versions"
+                " where catalog_agent_id = ? and card_revision = ?",
+                (agent_id, result["active_revision"]),
+            ).fetchone()
+            digest = str(version["digest"]) if version is not None else ""
+            candidate = conn.execute(
+                "select e.enrollment_id from enrollments e"
+                " join runtime_bindings b on b.binding_id = e.binding_id"
+                " and b.catalog_agent_id = e.catalog_agent_id and b.status = 'active'"
+                " join catalog_agents a on a.catalog_agent_id = e.catalog_agent_id"
+                " and a.merchant_id = e.merchant_id and a.administrative_state = 'active'"
+                " where e.catalog_agent_id = ? and e.merchant_id = ?"
+                " and e.status = 'canceled' and e.binding_id != ''"
+                " and e.approved_card_digest = ?"
+                " and (b.expires_at = '' or b.expires_at > ?)"
+                " order by e.authorized_at desc limit 1",
+                (agent_id, merchant_id, digest, now),
+            ).fetchone()
+            if candidate is not None:
+                conn.execute(
+                    "update enrollments set status='published'"
+                    " where enrollment_id = ? and status = 'canceled'",
+                    (str(candidate["enrollment_id"]),),
+                )
+                if conn.execute("select changes()").fetchone()[0] == 1:
+                    restored_enrollment_id = str(candidate["enrollment_id"])
+                    details["restored_enrollment_id"] = restored_enrollment_id
+                    restored_row = conn.execute(
+                        "select * from enrollments where enrollment_id = ?",
+                        (restored_enrollment_id,),
+                    ).fetchone()
+                    if (
+                        restored_row is not None
+                        and str(restored_row["public_profile_revision"]).startswith("sha256:")
+                    ):
+                        from kiwi_catalog.services.enrollments import (
+                            _hash,
+                            _opening_grant,
+                            _stable_grant,
+                        )
+
+                        epoch = int(restored_row["authorization_epoch"])
+                        if epoch > 1:
+                            seed = _stable_grant(
+                                restored_enrollment_id, str(restored_row["device_code_hash"])
+                            )
+                            previous_row = cast(
+                                Any,
+                                {
+                                    **dict(restored_row),
+                                    "authorization_epoch": epoch - 1,
+                                },
+                            )
+                            accounts = conn.execute(
+                                "select account_id from merchant_accounts"
+                                " where merchant_id = ? and status = 'active' and email_verified = 1",
+                                (merchant_id,),
+                            ).fetchall()
+                            for account in accounts:
+                                previous_grant = _opening_grant(
+                                    seed,
+                                    previous_row,
+                                    int(account["account_id"]),
+                                    merchant_id,
+                                    agent_id,
+                                    str(restored_row["approved_card_digest"]),
+                                )
+                                if hmac.compare_digest(
+                                    _hash(previous_grant), str(restored_row["grant_hash"])
+                                ):
+                                    current_grant = _opening_grant(
+                                        seed,
+                                        restored_row,
+                                        int(account["account_id"]),
+                                        merchant_id,
+                                        agent_id,
+                                        str(restored_row["approved_card_digest"]),
+                                    )
+                                    conn.execute(
+                                        "update enrollments set grant_hash = ?"
+                                        " where enrollment_id = ?",
+                                        (_hash(current_grant), restored_enrollment_id),
+                                    )
+                                    break
     else:
         state = _CARD_GOVERN_STATES[action]
         result = set_publication_state(

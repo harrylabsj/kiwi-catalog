@@ -867,6 +867,109 @@ class AccountCardGovernanceTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def _seed_bound_enrollment(self, cagt: str, *, binding_status: str = "active",
+                               digest: str = "sha256:rev1", binding_id: str = "bind-1",
+                               enrollment_binding_id: str | None = None,
+                               enrollment_id: str = "enr-card-govern-1",
+                               opening_profile: bool = False) -> tuple[str, str]:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            merchant_id = conn.execute(
+                "select merchant_id from catalog_agents where catalog_agent_id = ?", (cagt,)
+            ).fetchone()[0]
+            if binding_status != "missing":
+                conn.execute(
+                    "insert into runtime_bindings"
+                    " (binding_id,catalog_agent_id,merchant_id,runtime_origin,a2a_endpoint,key_id,"
+                    " key_thumbprint,key_jwk_json,binding_version,service_epoch,status,expires_at,"
+                    " created_at,updated_at)"
+                    " values(?,?,?,?,?,?,?,?,1,1,?,'','2026-09-26T00:00:00+00:00',"
+                    " '2026-09-26T00:00:00+00:00')",
+                    (binding_id, cagt, merchant_id, "https://acme.example",
+                     "https://acme.example/a2a", "https://acme.example", "sha256:thumb",
+                     '{"kty":"OKP","crv":"Ed25519","x":"test"}', binding_status),
+                )
+            conn.execute(
+                "insert into enrollments"
+                " (enrollment_id,device_code_hash,user_code,status,key_id,key_thumbprint,"
+                " key_jwk_json,runtime_origin,a2a_endpoint,public_preview_json,"
+                " public_profile_revision,approved_card_digest,merchant_id,catalog_agent_id,"
+                " grant_hash,scopes_json,expected_binding_version,authorization_epoch,"
+                " binding_id,created_at,expires_at,grant_expires_at,authorized_at)"
+                " values(?,?,?,'published',?,?,?,?,?,?,'1',?,?,?,'g','[\"runtime:bind\","
+                "\"card:publish\",\"heartbeat\"]',1,1,?,?,?,'','2026-09-26T00:00:00+00:00')",
+                (enrollment_id, f"hash-{enrollment_id}", f"U{enrollment_id[-6:]}".upper()[:8],
+                 "https://acme.example", "sha256:thumb",
+                 '{"kty":"OKP","crv":"Ed25519","x":"test"}', "https://acme.example",
+                 "https://acme.example/a2a", "{}", digest, merchant_id, cagt,
+                 enrollment_binding_id if enrollment_binding_id is not None else binding_id,
+                 "2026-09-26T00:00:00+00:00", "2026-09-26T00:00:00+00:00"),
+            )
+            if opening_profile:
+                from kiwi_catalog.services.enrollments import _hash, _opening_grant, _stable_grant
+
+                profile = "sha256:" + "b" * 64
+                conn.execute(
+                    "update enrollments set public_profile_revision = ? where enrollment_id = ?",
+                    (profile, enrollment_id),
+                )
+                conn.row_factory = sqlite3.Row
+                row = dict(conn.execute(
+                    "select * from enrollments where enrollment_id = ?", (enrollment_id,)
+                ).fetchone())
+                account_id = conn.execute(
+                    "select account_id from merchant_accounts where merchant_id = ?",
+                    (merchant_id,),
+                ).fetchone()[0]
+                seed = _stable_grant(enrollment_id, str(row["device_code_hash"]))
+                grant = _opening_grant(
+                    seed, row, int(account_id), merchant_id, cagt, digest
+                )
+                conn.execute(
+                    "update enrollments set grant_hash = ? where enrollment_id = ?",
+                    (_hash(grant), enrollment_id),
+                )
+            conn.execute(
+                "insert or ignore into listing_plans(plan_code,active_limit,updated_at)"
+                " values('lite',5,'2026-09-26T00:00:00+00:00')"
+            )
+            conn.execute(
+                "insert or ignore into merchant_listing_entitlements"
+                " (merchant_id,plan_code,status,updated_at)"
+                " values(?,'lite','active','2026-09-26T00:00:00+00:00')",
+                (merchant_id,),
+            )
+            conn.commit()
+            return merchant_id, enrollment_id
+        finally:
+            conn.close()
+
+    def _enrollment_status(self, enrollment_id: str) -> str:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return conn.execute(
+                "select status from enrollments where enrollment_id = ?", (enrollment_id,)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+    def _listing_entitlement(self, cagt: str) -> str:
+        from kiwi_catalog.api.handlers.listings import _require_current_listing_entitlement
+
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            merchant_id = conn.execute(
+                "select merchant_id from catalog_agents where catalog_agent_id = ?", (cagt,)
+            ).fetchone()[0]
+            try:
+                _require_current_listing_entitlement(conn, cagt, merchant_id, "bind-1")
+                return "allowed"
+            except Exception as exc:  # noqa: BLE001 - test helper classifies rejection
+                return type(exc).__name__
+        finally:
+            conn.close()
+
     # ── 生命周期 ──────────────────────────────────────────────────────────
 
     def test_pause_resume_withdraw_cycle(self) -> None:
@@ -954,6 +1057,82 @@ class AccountCardGovernanceTest(unittest.TestCase):
         cagt = self._create_agent(session)
         status, payload = self._govern(session, cagt, "pause", 0)
         self.assertEqual(status, 404, payload)
+
+    def test_resume_restores_bound_enrollment_and_listing_entitlement(self) -> None:
+        session = self._register()
+        cagt = self._create_agent(session)
+        self._seed_publication(cagt, "ACTIVE", 1)
+        _merchant_id, enrollment_id = self._seed_bound_enrollment(cagt)
+        self.assertEqual(self._listing_entitlement(cagt), "allowed")
+
+        status, payload = self._govern(session, cagt, "pause", 1)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self._enrollment_status(enrollment_id), "canceled")
+        self.assertEqual(self._listing_entitlement(cagt), "PermissionDenied")
+
+        status, payload = self._govern(session, cagt, "resume", 1)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["publication_state"], "ACTIVE")
+        self.assertEqual(self._enrollment_status(enrollment_id), "published")
+        self.assertEqual(self._listing_entitlement(cagt), "allowed")
+        conn = sqlite3.connect(self.db_path)
+        try:
+            details = json.loads(conn.execute(
+                "select details_json from audit_events"
+                " where event = 'card_publication_resumed' order by rowid desc limit 1"
+            ).fetchone()[0])
+        finally:
+            conn.close()
+        self.assertEqual(details.get("restored_enrollment_id"), enrollment_id)
+
+    def test_resume_refreshes_opening_grant_for_restored_enrollment(self) -> None:
+        from kiwi_catalog.services.enrollments import current_enrollment_grant
+
+        session = self._register()
+        cagt = self._create_agent(session)
+        self._seed_publication(cagt, "ACTIVE", 1)
+        _merchant_id, enrollment_id = self._seed_bound_enrollment(
+            cagt, opening_profile=True, enrollment_id="enr-card-opening-1"
+        )
+        status, payload = self._govern(session, cagt, "pause", 1)
+        self.assertEqual(status, 200, payload)
+        status, payload = self._govern(session, cagt, "resume", 1)
+        self.assertEqual(status, 200, payload)
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute(
+                "select * from enrollments where enrollment_id = ?", (enrollment_id,)
+            ).fetchone()
+            self.assertEqual(row["status"], "published")
+            self.assertEqual(int(row["authorization_epoch"]), 2)
+            self.assertIsNotNone(current_enrollment_grant(conn, row))
+        finally:
+            conn.close()
+
+    def test_resume_does_not_restore_unbound_or_mismatched_enrollment(self) -> None:
+        cases = (
+            ("revoked binding", {"binding_status": "revoked"}),
+            ("missing binding", {"binding_status": "missing"}),
+            ("unbound enrollment", {"enrollment_binding_id": ""}),
+            ("other card digest", {"digest": "sha256:other"}),
+        )
+        for index, (label, kwargs) in enumerate(cases):
+            with self.subTest(label=label):
+                session = self._register(f"ops-{index}@acme.example")
+                cagt = self._create_agent(session)
+                self._seed_publication(cagt, "ACTIVE", 1)
+                _merchant_id, enrollment_id = self._seed_bound_enrollment(
+                    cagt,
+                    binding_id=f"bind-{index}",
+                    enrollment_id=f"enr-card-govern-{index}",
+                    **kwargs,
+                )
+                status, payload = self._govern(session, cagt, "pause", 1)
+                self.assertEqual(status, 200, payload)
+                status, payload = self._govern(session, cagt, "resume", 1)
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(self._enrollment_status(enrollment_id), "canceled")
 
 
 class CardPublicFieldSafetyTest(unittest.TestCase):
